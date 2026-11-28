@@ -187,8 +187,14 @@ impl Vm {
     }
 
     /// Experimental: back guest RAM ahead of the guest touching it.
+    /// WHvAdviseGpaRange not available on Windows 10 (10.0.19041.6093 (WinBuild.160101.0800))
+    /// early exit without prefill
     fn prefill(&self, mode: &str) {
         if mode.is_empty() {
+            return;
+        }
+        if matches!(mode, "advise" | "advise-read") && !self.whp_vm.supports_populate() {
+            log::debug!("WHvAdviseGpaRange unavailable; guest RAM will be populated on demand");
             return;
         }
         let regions = self.regions.clone();
