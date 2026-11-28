@@ -543,7 +543,7 @@ impl VirtioGpu {
         // transfers, and fences — on hosts whose virglrenderer build has no
         // GL/virgl support (e.g. the Venus-oriented macOS build) all of those
         // fail, so the desktop path selects the 2D component explicitly.
-        let component = if env::var("KRUN_GPU_BACKEND").as_deref() == Ok("2d") {
+        let component = if super::uses_2d_component() {
             rutabaga_gfx::RutabagaComponentType::Rutabaga2D
         } else {
             rutabaga_gfx::RutabagaComponentType::VirglRenderer
