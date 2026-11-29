@@ -187,8 +187,9 @@ impl Vm {
     }
 
     /// Experimental: back guest RAM ahead of the guest touching it.
-    /// WHvAdviseGpaRange not available on Windows 10 (10.0.19041.6093 (WinBuild.160101.0800))
-    /// early exit without prefill
+    /// WHvAdviseGpaRange not available on Windows 10 (10.0.19041.6093 (WinBuild.160101.0800)) and lower
+    /// as it is not exported from WinHvPlatform.dll despite MS own documentation indicating otherwise
+    /// early exit without prefill if not available
     fn prefill(&self, mode: &str) {
         if mode.is_empty() {
             return;

@@ -106,8 +106,9 @@ struct OptionalWhpApis {
     set_virtual_processor_state: Option<SetVirtualProcessorState>,
 }
 
-
-/// Several WinHvPlatform.dlls are not available on Windows 10 (10.0.19041.6093 (WinBuild.160101.0800))
+/// Several functions aren't available on Windows 10 (10.0.19041.6093 (WinBuild.160101.0800)) and lower
+/// They are not exported from WinHvPlatform.dll despite MS own documentation indicating otherwise
+/// This function checks for each and bundles it up in OptionalWhpApis
 fn optional_whp_apis() -> &'static OptionalWhpApis {
     static APIS: OnceLock<OptionalWhpApis> = OnceLock::new();
     APIS.get_or_init(|| {
@@ -116,7 +117,8 @@ fn optional_whp_apis() -> &'static OptionalWhpApis {
         if module.is_null() {
             return OptionalWhpApis::default();
         }
-        // SAFETY: the exports have the signatures above. GetProcAddress returns
+        // SAFETY: the exports have the signatures above.
+        // GetProcAddress returns None for missing exports
         unsafe {
             OptionalWhpApis {
                 advise_gpa_range: mem::transmute::<_, Option<AdviseGpaRange>>(GetProcAddress(
