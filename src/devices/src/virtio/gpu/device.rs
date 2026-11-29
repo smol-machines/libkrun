@@ -238,7 +238,7 @@ impl VirtioDevice for Gpu {
             events_read: 0,
             events_clear: 0,
             num_scanouts: self.displays.len() as u32,
-            num_capsets: super::advertised_num_capsets(self.virgl_flags),
+            num_capsets: super::device_num_capsets(self.virgl_flags, super::uses_2d_component()),
         };
 
         let config_slice = config.as_slice();

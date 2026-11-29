@@ -97,6 +97,24 @@ pub fn advertised_capset_mask(virgl_flags: u32) -> u64 {
     }
 }
 
+/// Whether the device runs rutabaga's CPU 2D component
+/// (`KRUN_GPU_BACKEND=2d`), the display-only setup that renders no 3D.
+pub fn uses_2d_component() -> bool {
+    std::env::var("KRUN_GPU_BACKEND").as_deref() == Ok("2d")
+}
+
+/// How many capsets the device a guest sees advertises: none for the 2D
+/// component, which answers no capset query. Advertising any made the guest
+/// driver ask for capset 0, get an error and wait out its 5 s timeout on every
+/// boot of a display-only machine.
+pub fn device_num_capsets(virgl_flags: u32, two_d: bool) -> u32 {
+    if two_d {
+        0
+    } else {
+        advertised_num_capsets(virgl_flags)
+    }
+}
+
 /// How many capsets the device advertises in its config space, matching
 /// [`advertised_capset_mask`] so the guest never queries an index that is not
 /// there.
@@ -107,5 +125,19 @@ pub fn advertised_num_capsets(virgl_flags: u32) -> u32 {
         5
     } else {
         mask.count_ones()
+    }
+}
+
+#[cfg(test)]
+mod capset_tests {
+    use super::{advertised_num_capsets, device_num_capsets};
+
+    /// smolvm#2475's start delay: the 2D component answers no capset, so the
+    /// device must advertise none, whatever the flags say.
+    #[test]
+    fn the_2d_component_advertises_no_capsets() {
+        assert_eq!(device_num_capsets(0, true), 0);
+        assert_eq!(device_num_capsets(0, false), advertised_num_capsets(0));
+        assert!(advertised_num_capsets(0) > 0);
     }
 }
