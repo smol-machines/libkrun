@@ -917,7 +917,47 @@ type FileRuns = Option<Arc<Vec<(u64, u64)>>>;
 /// Cached runs by backing, keyed by the `Arc`'s address. The `Weak` is checked
 /// on every lookup, so a backing that was dropped, or a new one allocated at a
 /// reused address, is scanned afresh rather than handed another file's runs.
-type RunsByBacking = std::collections::HashMap<usize, (std::sync::Weak<File>, FileRuns)>;
+/// A disk file's entry also carries the [`DiskStamp`] it was scanned at, and
+/// is used only while the file still has that stamp.
+type RunsByBacking =
+    std::collections::HashMap<usize, (std::sync::Weak<File>, Option<DiskStamp>, FileRuns)>;
+
+/// A file on disk as of one moment: which file it is and when it last
+/// changed. A write changes its modification and change times; a resize
+/// changes its size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DiskStamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+/// How long a disk file must have gone unchanged before its runs are cached.
+/// File times advance only once per kernel clock tick, so a write landing in
+/// the same tick as a scan could leave the stamp as it was. A file last changed
+/// this long ago shows any later write as a newer change time.
+const DISK_STAMP_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The stamp of a regular file that has gone unchanged for at least
+/// [`DISK_STAMP_MIN_AGE`], or `None` if it changed more recently.
+fn settled_disk_stamp(file: &File) -> io::Result<Option<DiskStamp>> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata()?;
+    let changed = std::time::UNIX_EPOCH
+        + std::time::Duration::new(metadata.ctime().max(0) as u64, metadata.ctime_nsec() as u32);
+    let settled = std::time::SystemTime::now()
+        .duration_since(changed)
+        .is_ok_and(|age| age >= DISK_STAMP_MIN_AGE);
+    Ok(settled.then_some(DiskStamp {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+        size: metadata.size(),
+        mtime: (metadata.mtime(), metadata.mtime_nsec()),
+        ctime: (metadata.ctime(), metadata.ctime_nsec()),
+    }))
+}
 static BACKING_RUNS: std::sync::LazyLock<std::sync::Mutex<RunsByBacking>> =
     std::sync::LazyLock::new(Default::default);
 
@@ -928,19 +968,39 @@ thread_local! {
 }
 
 fn backing_runs(file: &Arc<File>) -> io::Result<FileRuns> {
-    // Only a write-sealed memfd (every delta a capture makes) is guaranteed not
-    // to change. Anything else, such as a restore base on disk or RAM still
-    // arriving lazily, is scanned on every call as before: a cached answer for
-    // a file still being written would map data that arrived later as zeros.
+    // A cached answer for a file still being written would map data that
+    // arrived later as zeros, so only backings known not to change are cached:
+    // - a write-sealed memfd (every delta a capture makes) never changes;
+    // - a regular file on disk (a restore base) is cached together with its
+    //   stamp and used only while the stamp is unchanged, and only once it has
+    //   settled. Scanning such a file again for every extent of every restore
+    //   costs seconds per branch on XFS, whose SEEK_DATA/SEEK_HOLE walk the
+    //   extent tree and the page cache: branches of a large restored source
+    //   missed their boot deadline.
+    // Anything else, such as an unsealed memfd still receiving RAM lazily, is
+    // scanned on every call: writes through a shared mapping of a memfd do not
+    // move its times, so a stamp could not tell that it changed.
     // SAFETY: fcntl on a descriptor this function borrows.
     let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
-    if seals < 0 || seals & libc::F_SEAL_WRITE == 0 {
+    let stamp = if seals >= 0 {
+        if seals & libc::F_SEAL_WRITE == 0 {
+            return scan_file_runs(file);
+        }
+        None
+    } else if io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+        // Not a memfd: a regular file.
+        match settled_disk_stamp(file)? {
+            Some(stamp) => Some(stamp),
+            None => return scan_file_runs(file),
+        }
+    } else {
         return scan_file_runs(file);
-    }
+    };
     let key = Arc::as_ptr(file) as usize;
     {
         let cache = BACKING_RUNS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((weak, runs)) = cache.get(&key)
+        if let Some((weak, cached_stamp, runs)) = cache.get(&key)
+            && *cached_stamp == stamp
             && weak
                 .upgrade()
                 .is_some_and(|cached| Arc::ptr_eq(&cached, file))
@@ -951,9 +1011,13 @@ fn backing_runs(file: &Arc<File>) -> io::Result<FileRuns> {
     // Scanned outside the lock: two restores of a new backing may both scan it,
     // which costs time but not correctness.
     let runs = scan_file_runs(file)?;
+    // A disk file that changed while it was scanned is not cached.
+    if stamp.is_some() && settled_disk_stamp(file)? != stamp {
+        return Ok(runs);
+    }
     let mut cache = BACKING_RUNS.lock().unwrap_or_else(|e| e.into_inner());
-    cache.retain(|_, (weak, _)| weak.strong_count() > 0);
-    cache.insert(key, (Arc::downgrade(file), runs.clone()));
+    cache.retain(|_, (weak, _, _)| weak.strong_count() > 0);
+    cache.insert(key, (Arc::downgrade(file), stamp, runs.clone()));
     Ok(runs)
 }
 
@@ -3790,6 +3854,135 @@ fn a_backings_data_runs_are_scanned_once_and_never_handed_to_another_backing() {
         data_runs(&second, 0, 8 * page, page).unwrap(),
         vec![(6 * page, 7 * page)]
     );
+}
+
+/// A restore base on disk that has settled is scanned once, however many
+/// extents map it, and scanned again once it changes.
+/// A directory on the file system `cargo test` runs from, not `/tmp`: `/tmp`
+/// is often tmpfs, whose files are shared memory, and shared memory is never
+/// cached as a disk file is. `None` if the working directory is shared memory too.
+#[cfg(test)]
+fn disk_tempdir() -> Option<tempfile::TempDir> {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let probe = File::create(dir.path().join("probe")).unwrap();
+    // SAFETY: fcntl on a descriptor owned here.
+    let shared_memory = unsafe { libc::fcntl(probe.as_raw_fd(), libc::F_GET_SEALS) } >= 0;
+    if shared_memory {
+        eprintln!("skipping: the working directory is shared memory, not a disk file system");
+        return None;
+    }
+    Some(dir)
+}
+
+#[test]
+fn a_settled_disk_backing_is_scanned_once_until_it_changes() {
+    let page = host_page_size();
+    let Some(dir) = disk_tempdir() else { return };
+    let path = dir.path().join("base");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .unwrap();
+    file.set_len((8 * page) as u64).unwrap();
+    file.write_all_at(&[1], page as u64).unwrap();
+    file.sync_all().unwrap();
+    thread::sleep(DISK_STAMP_MIN_AGE + std::time::Duration::from_millis(100));
+    let file = Arc::new(file);
+    let scans = || BACKING_SCANS.with(|scans| scans.get());
+    let reported = |runs: Vec<(usize, usize)>| runs.is_empty() || runs == vec![(0, 8 * page)];
+    let before = scans();
+    let first = data_runs(&file, 0, 8 * page, page).unwrap();
+    // A file system that cannot report holes reports the whole range as data.
+    assert!(
+        first == vec![(page, 2 * page)] || reported(first.clone()),
+        "{first:?}"
+    );
+    for _ in 0..100 {
+        assert_eq!(data_runs(&file, 0, 8 * page, page).unwrap(), first);
+    }
+    assert_eq!(
+        scans() - before,
+        1,
+        "one scan for the settled base, however many extents"
+    );
+
+    // A write moves the file's times: its runs are scanned again, not served stale.
+    file.write_all_at(&[1], (6 * page) as u64).unwrap();
+    let after_write = scans();
+    let runs = data_runs(&file, 0, 8 * page, page).unwrap();
+    assert!(scans() > after_write, "a changed file is scanned again");
+    if first == vec![(page, 2 * page)] {
+        assert_eq!(runs, vec![(page, 2 * page), (6 * page, 7 * page)]);
+    }
+}
+
+/// A restore of an image with many extents over a fragmented base on disk,
+/// as a branch of a large restored source makes: every extent asks for the
+/// base's runs. Scanning the base again for each of them took tens of seconds
+/// per restore, past a clone's boot deadline. Run with `--ignored`.
+#[test]
+#[ignore = "builds a 4 GiB sparse file with 100,000 data runs"]
+fn many_extents_over_a_fragmented_disk_base_scan_it_once() {
+    let page = host_page_size();
+    let Some(dir) = disk_tempdir() else { return };
+    let size: u64 = 4 << 30;
+    let runs = 100_000_u64;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(dir.path().join("fragmented"))
+        .unwrap();
+    file.set_len(size).unwrap();
+    let stride = size / runs;
+    for run in 0..runs {
+        file.write_all_at(&[1], run * stride).unwrap();
+    }
+    file.sync_all().unwrap();
+    thread::sleep(DISK_STAMP_MIN_AGE + std::time::Duration::from_millis(100));
+    let file = Arc::new(file);
+    let extent = (size / 500) as usize;
+    let started = std::time::Instant::now();
+    for index in 0..500_u64 {
+        data_runs(&file, index * extent as u64, extent, page).unwrap();
+    }
+    let elapsed = started.elapsed();
+    eprintln!(
+        "500 extents over a {runs}-run base: {} ms",
+        elapsed.as_millis()
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "500 extents took {elapsed:?}"
+    );
+}
+
+/// A disk file changed in the last moments may still be written within the
+/// same clock tick, so it is not cached until it has settled.
+#[test]
+fn a_disk_backing_that_just_changed_is_scanned_on_every_call() {
+    let page = host_page_size();
+    let Some(dir) = disk_tempdir() else { return };
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(dir.path().join("fresh"))
+        .unwrap();
+    file.set_len((8 * page) as u64).unwrap();
+    file.write_all_at(&[1], page as u64).unwrap();
+    let file = Arc::new(file);
+    let scans = || BACKING_SCANS.with(|scans| scans.get());
+    let before = scans();
+    for _ in 0..3 {
+        data_runs(&file, 0, 8 * page, page).unwrap();
+    }
+    assert_eq!(scans() - before, 3);
 }
 
 /// A backing that is not write-sealed may still be filling (RAM restored
