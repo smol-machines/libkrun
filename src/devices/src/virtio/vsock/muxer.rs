@@ -1287,6 +1287,15 @@ impl VsockMuxer {
         let id = ((pkt.src_port() as u64) << 32) | (defs::TSI_PROXY_PORT as u64);
 
         let update = if let Some(proxy_lock) = self.proxy_map.read().unwrap().get(&id) {
+            // The key is built from a source port the guest chooses, so it can
+            // name a host service's listener; data is only for a datagram proxy.
+            if proxy_lock.lock().unwrap().is_listener() {
+                warn!(
+                    "DGRAM ignoring OP_RW for {}: it names a listener",
+                    pkt.src_port()
+                );
+                return;
+            }
             debug!("DGRAM allowing OP_RW for {}", pkt.src_port());
             Some((proxy_lock.clone(), proxy_lock.lock().unwrap().sendmsg(pkt)))
         } else {

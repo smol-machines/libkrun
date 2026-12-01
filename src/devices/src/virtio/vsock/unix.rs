@@ -915,17 +915,22 @@ impl Proxy for UnixAcceptorProxy {
     fn status(&self) -> ProxyStatus {
         ProxyStatus::WaitingOnAccept
     }
+    // A listener only accepts. The guest picks the source port its packets are
+    // keyed by, so a packet can land here that was never meant for a listener
+    // (a datagram whose source port equals a host service's port). Refuse it
+    // rather than abort the VMM: a panic here unwinds into `krun_start_enter`,
+    // an `extern "C"` function, which aborts the whole process.
     fn connect(&mut self, _: &VsockPacket, _: TsiConnectReq) -> ProxyUpdate {
-        unreachable!()
+        refused(self.id, "connect")
     }
     fn getpeername(&mut self, _: &VsockPacket) {
-        unreachable!()
+        warn!("vsock listener {}: ignoring getpeername", self.id);
     }
     fn sendmsg(&mut self, _: &VsockPacket) -> ProxyUpdate {
-        unreachable!()
+        refused(self.id, "sendmsg")
     }
     fn sendto_addr(&mut self, _: TsiSendtoAddr) -> ProxyUpdate {
-        unreachable!()
+        refused(self.id, "sendto_addr")
     }
     fn listen(
         &mut self,
@@ -933,19 +938,19 @@ impl Proxy for UnixAcceptorProxy {
         _: TsiListenReq,
         _: &Option<HashMap<u16, u16>>,
     ) -> ProxyUpdate {
-        unreachable!()
+        refused(self.id, "listen")
     }
     fn accept(&mut self, _: u32, _: TsiAcceptReq) -> ProxyUpdate {
-        unreachable!()
+        refused(self.id, "accept")
     }
     fn update_peer_credit(&mut self, _: &VsockPacket) -> ProxyUpdate {
-        unreachable!()
+        refused(self.id, "update_peer_credit")
     }
     fn process_op_response(&mut self, _: &VsockPacket) -> ProxyUpdate {
-        unreachable!()
+        refused(self.id, "process_op_response")
     }
     fn release(&mut self) -> ProxyUpdate {
-        unreachable!()
+        refused(self.id, "release")
     }
     fn process_event(&mut self, evset: EventSet) -> ProxyUpdate {
         let mut update = ProxyUpdate::default();
@@ -1000,6 +1005,12 @@ impl Proxy for UnixAcceptorProxy {
 const ACCEPTOR_FAMILY: Family = Family::Unix;
 #[cfg(windows)]
 const ACCEPTOR_FAMILY: Family = Family::Inet;
+
+/// A request a listener does not serve: logged, and answered with no change.
+fn refused(id: u64, op: &str) -> ProxyUpdate {
+    warn!("vsock listener {id}: refusing {op}, which a listener does not serve");
+    ProxyUpdate::default()
+}
 
 #[cfg(test)]
 mod tests {
@@ -1223,6 +1234,29 @@ mod tests {
             assert!(!proxy.request_credit().signal_queue);
             assert!(proxy.rxq.lock().unwrap().is_empty());
         }
+    }
+
+    /// A guest picks the source port its datagrams are keyed by, so one can
+    /// reach a host service's listener (a datagram from port 6000 lands on the
+    /// agent control listener). Every request a listener does not serve is
+    /// refused with no change, never a panic, which would abort the VMM.
+    #[test]
+    #[cfg(unix)]
+    fn a_listener_refuses_what_it_does_not_serve_instead_of_aborting() {
+        let (mut listener, _file) = acceptor();
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+        let tx = TestQueue::new(GuestAddress(0x2000), &mem, 8);
+        let pkt = tx_packet(&mem, &tx, 4, 4);
+        for update in [
+            listener.sendmsg(&pkt),
+            listener.update_peer_credit(&pkt),
+            listener.process_op_response(&pkt),
+            listener.release(),
+        ] {
+            assert!(update.new_proxy.is_none());
+            assert!(matches!(update.remove_proxy, ProxyRemoval::Keep));
+        }
+        listener.getpeername(&pkt);
     }
 
     /// A TX packet whose header claims `len` bytes in a `desc_len`-byte data descriptor.
