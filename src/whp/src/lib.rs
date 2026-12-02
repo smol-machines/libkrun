@@ -6,10 +6,14 @@
 use std::ffi::c_void;
 use std::fmt::{Display, Formatter};
 use std::mem::{self, MaybeUninit};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use log::{debug, error};
 use windows_sys::Win32::Foundation::{S_OK, WHV_E_INSUFFICIENT_BUFFER};
+use windows_sys::Win32::System::Hypervisor::{
+    WHV_ADVISE_GPA_RANGE_CODE, WHV_MEMORY_RANGE_ENTRY, WHV_VIRTUAL_PROCESSOR_STATE_TYPE,
+    WHvAdviseGpaRangeCodePopulate,
+};
 use windows_sys::Win32::System::Hypervisor::{
     WHV_CAPABILITY, WHV_EMULATOR_CALLBACKS, WHV_EMULATOR_STATUS, WHV_MEMORY_ACCESS_CONTEXT,
     WHV_PARTITION_HANDLE, WHV_PARTITION_PROPERTY, WHV_PARTITION_PROPERTY_CODE,
@@ -42,13 +46,13 @@ use windows_sys::Win32::System::Hypervisor::{
     WHV_TRANSLATE_GVA_RESULT, WHV_TRANSLATE_GVA_RESULT_CODE, WHvTranslateGva,
 };
 use windows_sys::Win32::System::Hypervisor::{
-    WHvCapabilityCodeSyntheticProcessorFeaturesBanks, WHvGetVirtualProcessorState,
-    WHvRegisterGuestOsId, WHvRegisterReferenceTsc, WHvRegisterScontrol, WHvRegisterSiefp,
-    WHvRegisterSimp, WHvRegisterSint0, WHvRegisterSint1, WHvRegisterSint2, WHvRegisterSint3,
-    WHvRegisterSint4, WHvRegisterSint5, WHvRegisterSint6, WHvRegisterSint7, WHvRegisterSint8,
-    WHvRegisterSint9, WHvRegisterSint10, WHvRegisterSint11, WHvRegisterSint12, WHvRegisterSint13,
-    WHvRegisterSint14, WHvRegisterSint15, WHvRegisterVpAssistPage, WHvSetVirtualProcessorState,
-    WHvVirtualProcessorStateTypeSynicTimerState, WHvX64RegisterHypercall,
+    WHvCapabilityCodeSyntheticProcessorFeaturesBanks, WHvRegisterGuestOsId,
+    WHvRegisterReferenceTsc, WHvRegisterScontrol, WHvRegisterSiefp, WHvRegisterSimp,
+    WHvRegisterSint0, WHvRegisterSint1, WHvRegisterSint2, WHvRegisterSint3, WHvRegisterSint4,
+    WHvRegisterSint5, WHvRegisterSint6, WHvRegisterSint7, WHvRegisterSint8, WHvRegisterSint9,
+    WHvRegisterSint10, WHvRegisterSint11, WHvRegisterSint12, WHvRegisterSint13, WHvRegisterSint14,
+    WHvRegisterSint15, WHvRegisterVpAssistPage, WHvVirtualProcessorStateTypeSynicTimerState,
+    WHvX64RegisterHypercall,
 };
 // Register names + state APIs used for checkpoint/restore (snapshot & fork).
 use windows_sys::Win32::System::Hypervisor::{
@@ -67,11 +71,74 @@ use windows_sys::Win32::System::Hypervisor::{
     WHvX64RegisterTscAux, WHvX64RegisterTscDeadline, WHvX64RegisterXCr0, WHvX64RegisterXfd,
     WHvX64RegisterXfdErr, WHvX64RegisterXss,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::core::HRESULT;
 
+type AdviseGpaRange = unsafe extern "system" fn(
+    WHV_PARTITION_HANDLE,
+    *const WHV_MEMORY_RANGE_ENTRY,
+    u32,
+    WHV_ADVISE_GPA_RANGE_CODE,
+    *const c_void,
+    u32,
+) -> HRESULT;
+type GetVirtualProcessorState = unsafe extern "system" fn(
+    WHV_PARTITION_HANDLE,
+    u32,
+    WHV_VIRTUAL_PROCESSOR_STATE_TYPE,
+    *mut c_void,
+    u32,
+    *mut u32,
+) -> HRESULT;
+type SetVirtualProcessorState = unsafe extern "system" fn(
+    WHV_PARTITION_HANDLE,
+    u32,
+    WHV_VIRTUAL_PROCESSOR_STATE_TYPE,
+    *const c_void,
+    u32,
+) -> HRESULT;
+
+#[derive(Default)]
+struct OptionalWhpApis {
+    advise_gpa_range: Option<AdviseGpaRange>,
+    get_virtual_processor_state: Option<GetVirtualProcessorState>,
+    set_virtual_processor_state: Option<SetVirtualProcessorState>,
+}
+
+/// Several functions aren't available on Windows 10 (10.0.19041.6093 (WinBuild.160101.0800)) and lower
+/// They are not exported from WinHvPlatform.dll despite MS own documentation indicating otherwise
+/// This function checks for each and bundles it up in OptionalWhpApis
+fn optional_whp_apis() -> &'static OptionalWhpApis {
+    static APIS: OnceLock<OptionalWhpApis> = OnceLock::new();
+    APIS.get_or_init(|| {
+        // The mandatory imports keep WinHvPlatform.dll loaded for the lifetime of krun.dll.
+        let module = unsafe { GetModuleHandleA(c"WinHvPlatform.dll".as_ptr().cast()) };
+        if module.is_null() {
+            return OptionalWhpApis::default();
+        }
+        // SAFETY: the exports have the signatures above.
+        // GetProcAddress returns None for missing exports
+        unsafe {
+            OptionalWhpApis {
+                advise_gpa_range: mem::transmute::<_, Option<AdviseGpaRange>>(GetProcAddress(
+                    module,
+                    c"WHvAdviseGpaRange".as_ptr().cast(),
+                )),
+                get_virtual_processor_state: mem::transmute::<_, Option<GetVirtualProcessorState>>(
+                    GetProcAddress(module, c"WHvGetVirtualProcessorState".as_ptr().cast()),
+                ),
+                set_virtual_processor_state: mem::transmute::<_, Option<SetVirtualProcessorState>>(
+                    GetProcAddress(module, c"WHvSetVirtualProcessorState".as_ptr().cast()),
+                ),
+            }
+        }
+    })
+}
+
 #[derive(Debug)]
 pub enum Error {
+    UnsupportedApi(&'static str),
     CheckCapability(i32),
     HypervisorNotPresent,
     CreatePartition(i32),
@@ -102,6 +169,7 @@ impl Display for Error {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
         use Error::*;
         match self {
+            UnsupportedApi(api) => write!(f, "{api} is unavailable on this WHP host"),
             CheckCapability(hr) => write!(f, "WHvGetCapability failed: HRESULT 0x{hr:08x}"),
             HypervisorNotPresent => write!(f, "WHP hypervisor is not present on this system"),
             CreatePartition(hr) => write!(f, "WHvCreatePartition failed: HRESULT 0x{hr:08x}"),
@@ -346,12 +414,14 @@ fn get_processor_features_banks() -> Result<WHV_PROCESSOR_FEATURES_BANKS, Error>
 /// runtime, reference counter, hypercalls, VP index, reference TSC page,
 /// frequency MSRs).
 const SYNTH_BASE: u64 = 0xB8F;
+// Synthetic timers and direct-mode synthetic timers.
+const SYNTH_TIMERS: u64 = (1 << 5) | (1 << 22);
 /// Enlightenments that remove most interrupt-path exits: SynIC (4) and
 /// synthetic timers (5) with direct mode (22), APIC access MSRs and the VP
 /// assist page for lazy EOI (6), extended processor masks (24), TLB-flush
 /// hypercalls (25) and cluster-IPI hypercalls (26).
 const SYNTH_ENLIGHTENED: u64 =
-    SYNTH_BASE | 1 << 4 | 1 << 5 | 1 << 6 | 1 << 22 | 1 << 24 | 1 << 25 | 1 << 26;
+    SYNTH_BASE | SYNTH_TIMERS | 1 << 4 | 1 << 6 | 1 << 24 | 1 << 25 | 1 << 26;
 
 static ENLIGHTENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -605,11 +675,17 @@ impl WhpVm {
         // emulated PIT tick.
         let enlighten = std::env::var_os("SMOLVM_WHP_LEGACY_TIMERS").is_none()
             && supported_synthetic_features() & SYNTH_ENLIGHTENED == SYNTH_ENLIGHTENED;
-        let synth = tuning_knob("SMOLVM_WHP_SYNTH").unwrap_or(if enlighten {
+        let mut synth = tuning_knob("SMOLVM_WHP_SYNTH").unwrap_or(if enlighten {
             SYNTH_ENLIGHTENED
         } else {
             SYNTH_BASE
         });
+        // Only expose synthetic timers when their state can be checkpointed and restored.
+        let apis = optional_whp_apis();
+        if apis.get_virtual_processor_state.is_none() || apis.set_virtual_processor_state.is_none()
+        {
+            synth &= !SYNTH_TIMERS;
+        }
         let enlighten = synth & SYNTH_ENLIGHTENED == SYNTH_ENLIGHTENED;
         ENLIGHTENED.store(enlighten, std::sync::atomic::Ordering::Relaxed);
         debug!("WHP synthetic features {synth:#x} (enlightened: {enlighten})");
@@ -981,12 +1057,16 @@ impl WhpVm {
         }
     }
 
+    pub fn supports_populate(&self) -> bool {
+        optional_whp_apis().advise_gpa_range.is_some()
+    }
+
     /// Ask the hypervisor to back `[gpa, gpa+size)` now instead of on first
     /// guest touch (`WHvAdviseGpaRange` populate).
     pub fn populate(&self, gpa: u64, size: u64, write: bool) -> Result<(), Error> {
-        use windows_sys::Win32::System::Hypervisor::{
-            WHV_MEMORY_RANGE_ENTRY, WHvAdviseGpaRange, WHvAdviseGpaRangeCodePopulate,
-        };
+        let advise_gpa_range = optional_whp_apis()
+            .advise_gpa_range
+            .ok_or(Error::UnsupportedApi("WHvAdviseGpaRange"))?;
         let range = WHV_MEMORY_RANGE_ENTRY {
             GuestAddress: gpa,
             SizeInBytes: size,
@@ -995,7 +1075,7 @@ impl WhpVm {
         let advice: [u32; 2] = [0, write as u32];
         // SAFETY: valid partition handle, one range entry, correctly sized buffer.
         let hr = unsafe {
-            WHvAdviseGpaRange(
+            advise_gpa_range(
                 self.handle,
                 &range,
                 1,
@@ -1945,16 +2025,20 @@ impl WhpVcpu {
             .map_err(Error::GetXsaveState)?;
         // Only partitions with synthetic timers have this state; elsewhere the
         // query fails and the checkpoint simply carries none.
-        let synic_timers = self
-            .get_state_blob(|buf, len, written| unsafe {
-                WHvGetVirtualProcessorState(
-                    part,
-                    self.index,
-                    WHvVirtualProcessorStateTypeSynicTimerState,
-                    buf as *mut c_void,
-                    len,
-                    written,
-                )
+        let synic_timers = optional_whp_apis()
+            .get_virtual_processor_state
+            .and_then(|get_state| {
+                self.get_state_blob(|buf, len, written| unsafe {
+                    get_state(
+                        part,
+                        self.index,
+                        WHvVirtualProcessorStateTypeSynicTimerState,
+                        buf.cast(),
+                        len,
+                        written,
+                    )
+                })
+                .ok()
             })
             .unwrap_or_default();
 
@@ -1972,6 +2056,15 @@ impl WhpVcpu {
     /// per-register fallback), then the XSAVE area, then the LAPIC state so the
     /// interrupt-controller view wins over CR8/APIC-base.
     pub fn restore_state(&self, state: &WhpVcpuState) -> Result<(), Error> {
+        let timers = &state.synic_timers;
+        let set_timer_state = (!timers.is_empty() && timers.len() <= 1 << 20)
+            .then(|| {
+                optional_whp_apis()
+                    .set_virtual_processor_state
+                    .ok_or(Error::UnsupportedApi("WHvSetVirtualProcessorState"))
+            })
+            .transpose()?;
+
         // WHP creates every secondary VP in StartupSuspend. A cold restore
         // skips the guest's INIT/SIPI boot sequence, so a restored AP would
         // otherwise remain parked with its interrupts pending forever. Release
@@ -2061,14 +2154,14 @@ impl WhpVcpu {
 
         // After SCONTROL/SINTs (registers above): re-arm the synthetic timers,
         // or a guest whose clockevent is a direct-mode stimer never ticks again.
-        if !state.synic_timers.is_empty() && state.synic_timers.len() <= 1 << 20 {
+        if let Some(set_state) = set_timer_state {
             let hr = unsafe {
-                WHvSetVirtualProcessorState(
+                set_state(
                     part,
                     self.index,
                     WHvVirtualProcessorStateTypeSynicTimerState,
-                    state.synic_timers.as_ptr() as *const c_void,
-                    state.synic_timers.len() as u32,
+                    timers.as_ptr().cast(),
+                    timers.len() as u32,
                 )
             };
             if hr != S_OK {
