@@ -548,7 +548,14 @@ impl Epoll {
                     )
                 };
                 if rc != 0 {
-                    EventSet::empty()
+                    // A closed socket can no longer reset `wsa_event`, so re-arming
+                    // would re-fire at once forever. Stay quiet until `Delete`.
+                    debug!(
+                        "epoll: socket {:?} gone: {}",
+                        watch.socket,
+                        io::Error::last_os_error()
+                    );
+                    continue;
                 } else {
                     let mut set = wsa_events_to_set(nev.lNetworkEvents);
                     // A failed nonblocking connect signals FD_CONNECT with a
@@ -823,6 +830,41 @@ mod tests {
             .ctl(ControlOperation::Delete, ev, &EpollEvent::default())
             .unwrap();
         close(ev);
+    }
+
+    #[test]
+    fn test_closed_socket_stops_delivering() {
+        use std::io::Write;
+        use std::net::{TcpListener, TcpStream};
+        use std::os::windows::io::AsRawSocket;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (sock, _) = listener.accept().unwrap();
+        let handle = sock.as_raw_socket() as HANDLE;
+
+        let mut epoll = Epoll::new().unwrap();
+        let event = EpollEvent::new(EventSet::IN, handle as u64);
+        epoll.ctl(ControlOperation::Add, handle, &event).unwrap();
+
+        // Leave the socket readable, so its event is signaled when it closes.
+        peer.write_all(b"x").unwrap();
+        let mut buf = [0u8; 1];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sock.peek(&mut buf).is_err() {
+            assert!(Instant::now() < deadline, "the write never arrived");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(sock);
+
+        // An owner that closes without `Delete` must not get a busy loop.
+        let mut ready = vec![EpollEvent::default(); 8];
+        assert_eq!(epoll.wait(8, 100, &mut ready).unwrap(), 0);
+        assert_eq!(epoll.wait(8, 100, &mut ready).unwrap(), 0);
+
+        epoll
+            .ctl(ControlOperation::Delete, handle, &EpollEvent::default())
+            .unwrap();
     }
 
     // -- Edge-triggered tests -----------------------------------------------
