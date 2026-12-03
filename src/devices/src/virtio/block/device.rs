@@ -109,12 +109,14 @@ pub(crate) struct DiskProperties {
 /// has one writer.
 pub(crate) enum DiskBackend {
     Sync(RwLock<SyncFormatAccess<Box<dyn DynStorage>>>),
-    /// A raw disk whose server orders its own requests (one served over NBD):
+    /// A raw disk whose server orders its own requests (one served over NBD, or
+    /// a block device of the host opened past the page cache):
     /// there is no metadata here for a write to change, so writes share the
     /// accessor as reads do and the worker's lanes run both at once. Each
     /// request there is a round trip, and one at a time would make a guest
     /// that queues thirty-two wait for thirty-two round trips.
-    // Made only for a disk served over a socket, which Windows has none of.
+    // Made only for a disk served over a socket or a block device of the host,
+    // which Windows has neither of here.
     #[cfg_attr(not(unix), allow(dead_code))]
     SharedWrites(RwLock<SyncFormatAccess<Box<dyn DynStorage>>>),
     AsyncRaw {
@@ -467,6 +469,31 @@ pub struct DiskPivotRollback {
 /// with the backing file's discard alignment. Shared by [`Block::new`] and
 /// [`create_overlay`] so both agree on raw/qcow2/vmdk open semantics (including
 /// recursive backing-chain resolution for qcow2).
+/// Whether `path` names a block device of the host.
+fn is_block_device(path: &str) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::metadata(path).is_ok_and(|m| m.file_type().is_block_device())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Whether a raw disk's writes run on the worker's lanes, at once with its
+/// reads and with each other: a block device of the host, opened past the
+/// page cache, on the synchronous engine. Such a device orders its own
+/// requests as a disk does, and has no metadata here for a write to change.
+/// Opened through the page cache a write there is a copy into memory, and
+/// one at a time costs nothing; past it each is the device's own time, and
+/// one at a time makes a guest that queues thirty-two wait for thirty-two.
+fn raw_device_shares_writes(direct_io: bool, io_engine: BlockIoEngine, block_device: bool) -> bool {
+    direct_io && block_device && io_engine == BlockIoEngine::Sync
+}
+
 pub(crate) fn open_disk_format(
     path: &str,
     format: ImageType,
@@ -554,7 +581,13 @@ pub(crate) fn open_disk_format(
                 None
             };
             let raw = Raw::<Box<dyn DynStorage>>::open_image_sync(Box::new(file), writable)?;
-            disk_backend(raw, io_engine, prepared_async)?
+            if raw_device_shares_writes(direct_io, io_engine, is_block_device(path)) {
+                Arc::new(DiskBackend::SharedWrites(RwLock::new(
+                    SyncFormatAccess::new(raw)?,
+                )))
+            } else {
+                disk_backend(raw, io_engine, prepared_async)?
+            }
         }
         ImageType::Vmdk => {
             let vmdk =
@@ -1172,6 +1205,27 @@ impl VmmExitObserver for Block {
             self.id,
             (started.elapsed() - flushed).as_millis()
         );
+    }
+}
+
+#[cfg(test)]
+mod shared_write_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_direct_block_device_on_the_sync_engine_shares_its_writes() {
+        assert!(raw_device_shares_writes(true, BlockIoEngine::Sync, true));
+        // Through the page cache, a regular file, or the ring: as before.
+        assert!(!raw_device_shares_writes(false, BlockIoEngine::Sync, true));
+        assert!(!raw_device_shares_writes(true, BlockIoEngine::Sync, false));
+        assert!(!raw_device_shares_writes(true, BlockIoEngine::Async, true));
+    }
+
+    #[test]
+    fn a_regular_file_is_not_a_block_device() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        assert!(!is_block_device(file.path().to_str().unwrap()));
+        assert!(!is_block_device("/nonexistent/disk"));
     }
 }
 
