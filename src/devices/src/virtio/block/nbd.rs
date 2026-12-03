@@ -135,16 +135,56 @@ fn connect(socket: &Path, volume: &str) -> io::Result<(Connection, u64)> {
     let mut export = [0u8; 10];
     s.read_exact(&mut export)?;
     let size = u64::from_be_bytes(export[..8].try_into().unwrap());
-    // A small reply and its data arrive together: read them in one call.
-    let reader = io::BufReader::with_capacity(256 << 10, s.try_clone()?);
-    Ok((Connection { writer: s, reader }, size))
+    Ok((s, size))
 }
 
-/// One connection to the server: requests go out on `writer`, and replies
-/// are read through `reader`.
-struct Connection {
-    writer: UnixStream,
-    reader: io::BufReader<UnixStream>,
+/// One connection to the server.
+type Connection = UnixStream;
+
+/// Move every byte of `iov` through `call` (`readv` or `writev` on one
+/// descriptor), which may take fewer than it is offered. `seen` is told the
+/// count so far after each call and may end the transfer early.
+fn transfer(
+    iov: &mut [libc::iovec],
+    mut call: impl FnMut(&[libc::iovec]) -> isize,
+    mut seen: impl FnMut(usize) -> Result<bool, Failure>,
+) -> Result<(), Failure> {
+    // The most buffers one call takes (IOV_MAX on every Unix this runs on).
+    const MOST: usize = 1024;
+    let (mut at, mut total) = (0, 0);
+    while at < iov.len() {
+        if iov[at].iov_len == 0 {
+            at += 1;
+            continue;
+        }
+        let n = call(&iov[at..iov.len().min(at + MOST)]);
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(Failure::Transport(e));
+        }
+        if n == 0 {
+            return Err(Failure::Transport(io::ErrorKind::UnexpectedEof.into()));
+        }
+        total += n as usize;
+        let mut left = n as usize;
+        while left > 0 {
+            let take = left.min(iov[at].iov_len);
+            // SAFETY: stays within the buffer this entry described.
+            iov[at].iov_base = unsafe { iov[at].iov_base.add(take) };
+            iov[at].iov_len -= take;
+            left -= take;
+            if iov[at].iov_len == 0 {
+                at += 1;
+            }
+        }
+        if seen(total)? {
+            return Ok(());
+        }
+    }
+    Ok(())
 }
 
 impl NbdStorage {
@@ -179,63 +219,102 @@ impl NbdStorage {
         })
     }
 
-    /// One request and its reply on `s`. `data` is what a write sends; `out`
-    /// is where a read's bytes go.
-    fn exchange(
+    /// One request and its reply on `s`. `send` is what a write sends and
+    /// `receive` where a read's bytes go: the guest's own buffers, so nothing
+    /// is copied on the way. A request leaves in one call, and a reply and
+    /// its data arrive in one when the server sent them together.
+    ///
+    /// # Safety
+    /// Every entry of `send` and `receive` describes memory that stays valid,
+    /// and for `receive` writable, for the length of the call.
+    unsafe fn exchange(
         &self,
         s: &mut Connection,
         cmd: u16,
         offset: u64,
-        data: &[u8],
-        out: &mut [u8],
+        send: &[libc::iovec],
+        receive: &[libc::iovec],
         length: u32,
     ) -> Result<(), Failure> {
+        use std::os::fd::AsRawFd;
+        let fd = s.as_raw_fd();
         let handle = self.handle.fetch_add(1, Ordering::Relaxed);
+        let bytes = |iov: &[libc::iovec]| iov.iter().map(|v| v.iov_len).sum::<usize>();
         let len = match cmd {
-            CMD_READ => out.len() as u32,
-            CMD_WRITE => data.len() as u32,
+            CMD_READ => bytes(receive) as u32,
+            CMD_WRITE => bytes(send) as u32,
             _ => length,
         };
-        // The request and what it writes leave in one call.
-        let mut head = Vec::with_capacity(28 + data.len());
-        head.resize(28, 0u8);
+        let mut head = [0u8; 28];
         head[..4].copy_from_slice(&REQUEST_MAGIC.to_be_bytes());
         head[6..8].copy_from_slice(&cmd.to_be_bytes());
         head[8..16].copy_from_slice(&handle.to_be_bytes());
         head[16..24].copy_from_slice(&offset.to_be_bytes());
         head[24..28].copy_from_slice(&len.to_be_bytes());
-        if cmd == CMD_WRITE {
-            head.extend_from_slice(data);
-        }
-        s.writer.write_all(&head)?;
+        let mut out = Vec::with_capacity(1 + send.len());
+        out.push(libc::iovec {
+            iov_base: head.as_mut_ptr().cast(),
+            iov_len: head.len(),
+        });
+        out.extend_from_slice(send);
+        transfer(
+            &mut out,
+            // SAFETY: `out` describes `head` and the caller's buffers.
+            |iov| unsafe { libc::writev(fd, iov.as_ptr(), iov.len() as libc::c_int) },
+            |_| Ok(false),
+        )?;
+
         let mut reply = [0u8; 16];
-        s.reader.read_exact(&mut reply)?;
-        if u32::from_be_bytes(reply[..4].try_into().unwrap()) != REPLY_MAGIC
-            || u64::from_be_bytes(reply[8..16].try_into().unwrap()) != handle
-        {
-            return Err(Failure::Transport(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "the server's reply does not match the request",
-            )));
-        }
-        let error = u32::from_be_bytes(reply[4..8].try_into().unwrap());
-        if error != 0 {
-            return Err(Failure::Refused(error));
-        }
-        if cmd == CMD_READ {
-            s.reader.read_exact(out)?;
-        }
-        Ok(())
+        let mut into = Vec::with_capacity(1 + receive.len());
+        into.push(libc::iovec {
+            iov_base: reply.as_mut_ptr().cast(),
+            iov_len: reply.len(),
+        });
+        into.extend_from_slice(receive);
+        let reply_at = reply.as_ptr();
+        let mut checked = false;
+        transfer(
+            &mut into,
+            // SAFETY: `into` describes `reply` and the caller's buffers.
+            |iov| unsafe { libc::readv(fd, iov.as_ptr(), iov.len() as libc::c_int) },
+            |total| {
+                if checked || total < 16 {
+                    return Ok(false);
+                }
+                checked = true;
+                // SAFETY: the reply's sixteen bytes have all been written.
+                let reply = unsafe { std::slice::from_raw_parts(reply_at, 16) };
+                if u32::from_be_bytes(reply[..4].try_into().unwrap()) != REPLY_MAGIC
+                    || u64::from_be_bytes(reply[8..16].try_into().unwrap()) != handle
+                {
+                    return Err(Failure::Transport(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "the server's reply does not match the request",
+                    )));
+                }
+                // A refusal carries no data: nothing more is coming.
+                match u32::from_be_bytes(reply[4..8].try_into().unwrap()) {
+                    0 => Ok(false),
+                    error if total == 16 => Err(Failure::Refused(error)),
+                    _ => Err(Failure::Transport(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "the server sent data with a refusal",
+                    ))),
+                }
+            },
+        )
     }
 
     /// Issue a request, connecting again and issuing it again if the server
     /// goes away in the middle of it.
-    fn request(
+    /// # Safety
+    /// As [`Self::exchange`].
+    unsafe fn request(
         &self,
         cmd: u16,
         offset: u64,
-        data: &[u8],
-        out: &mut [u8],
+        send: &[libc::iovec],
+        receive: &[libc::iovec],
         length: u32,
     ) -> io::Result<()> {
         // A connection nobody is using, if there is one: a request does not
@@ -257,7 +336,11 @@ impl NbdStorage {
                     Err(e) => return Err(e),
                 }
             }
-            match self.exchange(held.as_mut().unwrap(), cmd, offset, data, out, length) {
+            // SAFETY: the caller's, passed on unchanged.
+            let done = unsafe {
+                self.exchange(held.as_mut().unwrap(), cmd, offset, send, receive, length)
+            };
+            match done {
                 Ok(()) => return Ok(()),
                 Err(Failure::Refused(code)) => {
                     return Err(io::Error::from_raw_os_error(code as i32));
@@ -283,7 +366,8 @@ impl NbdStorage {
         const MOST: u64 = 1 << 30;
         while length > 0 {
             let now = length.min(MOST);
-            self.request(CMD_TRIM, offset, &[], &mut [], now as u32)?;
+            // SAFETY: no buffers.
+            unsafe { self.request(CMD_TRIM, offset, &[], &[], now as u32) }?;
             offset += now;
             length -= now;
         }
@@ -308,17 +392,14 @@ impl Storage for NbdStorage {
         Ok(self.image.parent().unwrap_or(Path::new("/")).join(relative))
     }
 
-    async unsafe fn pure_readv(&self, mut bufv: IoVectorMut<'_>, offset: u64) -> io::Result<()> {
-        let mut data = vec![0u8; bufv.len() as usize];
-        self.request(CMD_READ, offset, &[], &mut data, 0)?;
-        bufv.copy_from_slice(&data);
-        Ok(())
+    async unsafe fn pure_readv(&self, bufv: IoVectorMut<'_>, offset: u64) -> io::Result<()> {
+        // SAFETY: the guest's buffers, valid and writable while `bufv` lives.
+        unsafe { self.request(CMD_READ, offset, &[], bufv.as_iovec(), 0) }
     }
 
     async unsafe fn pure_writev(&self, bufv: IoVector<'_>, offset: u64) -> io::Result<()> {
-        let mut data = vec![0u8; bufv.len() as usize];
-        bufv.copy_into_slice(&mut data);
-        self.request(CMD_WRITE, offset, &data, &mut [], 0)
+        // SAFETY: the guest's buffers, valid while `bufv` lives.
+        unsafe { self.request(CMD_WRITE, offset, bufv.as_iovec(), &[], 0) }
     }
 
     async unsafe fn pure_write_zeroes(&self, offset: u64, length: u64) -> io::Result<()> {
@@ -342,7 +423,8 @@ impl Storage for NbdStorage {
     }
 
     async fn sync(&self) -> io::Result<()> {
-        self.request(CMD_FLUSH, 0, &[], &mut [], 0)
+        // SAFETY: no buffers.
+        unsafe { self.request(CMD_FLUSH, 0, &[], &[], 0) }
     }
 
     async unsafe fn invalidate_cache(&self) -> io::Result<()> {
@@ -438,27 +520,51 @@ mod tests {
         (dir, storage, held)
     }
 
+    fn write(storage: &NbdStorage, offset: u64, data: &[u8]) -> io::Result<()> {
+        let iov = [libc::iovec {
+            iov_base: data.as_ptr() as *mut _,
+            iov_len: data.len(),
+        }];
+        unsafe { storage.request(CMD_WRITE, offset, &iov, &[], 0) }
+    }
+
+    /// Read into two buffers of unequal length, as a guest's request arrives.
+    fn read(storage: &NbdStorage, offset: u64, out: &mut [u8]) -> io::Result<()> {
+        let (a, b) = out.split_at_mut(out.len() / 3);
+        let iov = [a, b].map(|part| libc::iovec {
+            iov_base: part.as_mut_ptr().cast(),
+            iov_len: part.len(),
+        });
+        unsafe { storage.request(CMD_READ, offset, &[], &iov, 0) }
+    }
+
     #[test]
     fn reads_writes_flushes_and_discards_reach_the_server() {
         let (_dir, storage, held) = disk(0);
         assert_eq!(storage.size().unwrap(), 1 << 20);
         let written: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
-        storage
-            .request(CMD_WRITE, 4096, &written, &mut [], 0)
-            .unwrap();
-        storage.request(CMD_FLUSH, 0, &[], &mut [], 0).unwrap();
-        let mut read = vec![0u8; 8192];
-        storage.request(CMD_READ, 4096, &[], &mut read, 0).unwrap();
-        assert_eq!(read, written);
+        write(&storage, 4096, &written).unwrap();
+        unsafe { storage.request(CMD_FLUSH, 0, &[], &[], 0) }.unwrap();
+        let mut back = vec![0u8; 8192];
+        read(&storage, 4096, &mut back).unwrap();
+        assert_eq!(back, written);
         assert_eq!(held.lock().unwrap()[4096..12288], written[..]);
         // Half of it given back: that half reads as zeros, the rest stands.
         storage.trim(4096, 4096).unwrap();
-        storage.request(CMD_READ, 4096, &[], &mut read, 0).unwrap();
-        assert!(read[..4096].iter().all(|b| *b == 0));
-        assert_eq!(read[4096..], written[4096..]);
-        // What the server refuses is its answer, not a reason to ask again.
-        let refused = storage.request(CMD_READ, 1 << 20, &[], &mut read, 0);
+        read(&storage, 4096, &mut back).unwrap();
+        assert!(back[..4096].iter().all(|b| *b == 0));
+        assert_eq!(back[4096..], written[4096..]);
+        // What the server refuses is its answer, not a reason to ask again,
+        // and the buffers it was to fill are left as they were.
+        let refused = read(&storage, 1 << 20, &mut back);
         assert_eq!(refused.unwrap_err().raw_os_error(), Some(22));
+        assert_eq!(back[4096..], written[4096..]);
+        // A request larger than one call moves at a time.
+        let large: Vec<u8> = (0..600_000).map(|i| (i % 239) as u8).collect();
+        write(&storage, 8192, &large).unwrap();
+        let mut back = vec![0u8; large.len()];
+        read(&storage, 8192, &mut back).unwrap();
+        assert!(back == large);
     }
 
     #[test]
@@ -466,9 +572,7 @@ mod tests {
         // More drops than there are connections, so some are dropped twice.
         let (_dir, storage, held) = disk(CONNECTIONS + 2);
         for i in 0..(2 * CONNECTIONS as u64 + 4) {
-            storage
-                .request(CMD_WRITE, i * 512, &[i as u8 + 1; 512], &mut [], 0)
-                .unwrap();
+            write(&storage, i * 512, &[i as u8 + 1; 512]).unwrap();
         }
         let held = held.lock().unwrap();
         for i in 0..(2 * CONNECTIONS + 4) {
