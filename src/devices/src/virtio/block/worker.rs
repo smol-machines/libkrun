@@ -757,25 +757,35 @@ impl BlockWorker {
             };
             batch.push((index, header, reader, writer));
         }
+        // A disk whose server orders its own requests takes writes on lanes
+        // too. Flush, discard and the rest still wait for everything in
+        // flight: a flush then covers every write that was answered before it.
+        let shared_writes = self.disk.file.shares_writes();
+        let on_lanes = |request_type: u32| {
+            request_type == VIRTIO_BLK_T_IN || (shared_writes && request_type == VIRTIO_BLK_T_OUT)
+        };
         let reads = batch
             .iter()
-            .filter(|(_, header, _, _)| header.request_type == VIRTIO_BLK_T_IN)
+            .filter(|(_, header, _, _)| on_lanes(header.request_type))
             .count();
         let use_lanes = reads > 1 || self.lanes.as_ref().is_some_and(|l| l.in_flight > 0);
         for (index, header, mut reader, mut writer) in batch {
-            if use_lanes && header.request_type == VIRTIO_BLK_T_IN {
-                // SAFETY: the writer only holds slices of the guest mapping,
-                // which this worker keeps alive, and every job is drained
-                // before the worker returns (stop) or runs a barrier.
+            if use_lanes && on_lanes(header.request_type) {
+                // SAFETY: the reader and the writer only hold slices of the
+                // guest mapping, which this worker keeps alive, and every job
+                // is drained before the worker returns (stop) or runs a barrier.
                 let job = read_lanes::Job {
                     index,
                     header,
+                    reader: (header.request_type == VIRTIO_BLK_T_OUT).then(|| unsafe {
+                        std::mem::transmute::<Reader<'_>, Reader<'static>>(reader)
+                    }),
                     writer: unsafe { std::mem::transmute::<Writer<'_>, Writer<'static>>(writer) },
                 };
                 self.lanes.as_mut().unwrap().submit(job);
                 continue;
             }
-            if header.request_type != VIRTIO_BLK_T_IN {
+            if !on_lanes(header.request_type) {
                 signal_needed |= self.lanes_publish(mem, true);
             }
             let started = blk_stats::start();
@@ -1535,9 +1545,9 @@ mod blk_stats {
 mod read_lanes {
     use super::{RequestHeader, VIRTIO_BLK_S_IOERR, VIRTIO_BLK_S_OK};
     use crate::virtio::block::device::DiskBackend;
-    use crate::virtio::descriptor_utils::Writer;
+    use crate::virtio::descriptor_utils::{Reader, Writer};
     use crate::virtio::file_traits::FileReadWriteAtVolatile;
-    use imago::io_buffers::IoVectorMut;
+    use imago::io_buffers::{IoVector, IoVectorMut};
     use log::error;
     use std::io::{self, Error, ErrorKind};
     use std::sync::Arc;
@@ -1552,6 +1562,8 @@ mod read_lanes {
     pub struct Job {
         pub index: u16,
         pub header: RequestHeader,
+        /// What a write sends; `None` for a read.
+        pub reader: Option<Reader<'static>>,
         pub writer: Writer<'static>,
     }
     // SAFETY: a job is owned by exactly one lane at a time; its slices point
@@ -1596,13 +1608,54 @@ mod read_lanes {
             Ok(len)
         }
 
-        fn write_at_volatile(&self, _slice: VolatileSlice, _offset: u64) -> io::Result<usize> {
-            Err(Error::new(ErrorKind::Unsupported, "read lanes never write"))
+        fn write_at_volatile(&self, slice: VolatileSlice, offset: u64) -> io::Result<usize> {
+            self.write_vectored_at_volatile(&[slice], offset)
+        }
+
+        // Reached only for a disk that shares its writes: the worker hands
+        // no other disk's writes to a lane.
+        fn write_vectored_at_volatile(
+            &self,
+            bufs: &[VolatileSlice],
+            offset: u64,
+        ) -> io::Result<usize> {
+            if bufs.is_empty() {
+                return Ok(0);
+            }
+            if !self.0.shares_writes() {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "this disk's writes do not run on lanes",
+                ));
+            }
+            let (iovec, _guard) = IoVector::from_volatile_slice(bufs);
+            let len = iovec
+                .len()
+                .try_into()
+                .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+            self.0.writev(iovec, offset)?;
+            Ok(len)
         }
     }
 
     fn run(disk: &SharedDisk, job: &mut Job) -> (u8, usize) {
         let started = super::blk_stats::start();
+        if let Some(reader) = job.reader.as_mut() {
+            let len = reader.available_bytes();
+            let r = if !len.is_multiple_of(512) {
+                (VIRTIO_BLK_S_IOERR as u8, 0)
+            } else {
+                match reader.read_to_at(disk, len, job.header.sector.saturating_mul(512)) {
+                    Ok(_) => (VIRTIO_BLK_S_OK as u8, 0),
+                    Err(e) => {
+                        error!("block write lane request failed: {e:?}");
+                        (VIRTIO_BLK_S_IOERR as u8, 0)
+                    }
+                }
+            };
+            super::blk_stats::finish(job.header.request_type, len, started);
+            return r;
+        }
         let len = job.writer.available_bytes().saturating_sub(1);
         let r = if !len.is_multiple_of(512) {
             (VIRTIO_BLK_S_IOERR as u8, 0)

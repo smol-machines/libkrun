@@ -109,6 +109,14 @@ pub(crate) struct DiskProperties {
 /// has one writer.
 pub(crate) enum DiskBackend {
     Sync(RwLock<SyncFormatAccess<Box<dyn DynStorage>>>),
+    /// A raw disk whose server orders its own requests (one served over NBD):
+    /// there is no metadata here for a write to change, so writes share the
+    /// accessor as reads do and the worker's lanes run both at once. Each
+    /// request there is a round trip, and one at a time would make a guest
+    /// that queues thirty-two wait for thirty-two round trips.
+    // Made only for a disk served over a socket, which Windows has none of.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    SharedWrites(RwLock<SyncFormatAccess<Box<dyn DynStorage>>>),
     AsyncRaw {
         access: RwLock<SyncFormatAccess<Box<dyn DynStorage>>>,
         prepared_async: Box<Mutex<Option<AsyncIo>>>,
@@ -116,6 +124,12 @@ pub(crate) enum DiskBackend {
 }
 
 impl DiskBackend {
+    /// Whether writes may run at once with reads and with each other.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn shares_writes(&self) -> bool {
+        matches!(self, Self::SharedWrites(_))
+    }
+
     pub(crate) fn supports_async_io(&self) -> bool {
         matches!(self, Self::AsyncRaw { .. })
     }
@@ -123,7 +137,7 @@ impl DiskBackend {
     pub(crate) fn take_async_io(&self) -> Option<AsyncIo> {
         match self {
             Self::AsyncRaw { prepared_async, .. } => prepared_async.lock().unwrap().take(),
-            Self::Sync(_) => None,
+            Self::Sync(_) | Self::SharedWrites(_) => None,
         }
     }
 
@@ -135,14 +149,16 @@ impl DiskBackend {
 
     pub(crate) fn size(&self) -> u64 {
         match self {
-            Self::Sync(access) => access.read().unwrap().size(),
+            Self::Sync(access) | Self::SharedWrites(access) => access.read().unwrap().size(),
             Self::AsyncRaw { access, .. } => access.read().unwrap().size(),
         }
     }
 
     pub(crate) fn readv(&self, buf: IoVectorMut<'_>, offset: u64) -> io::Result<()> {
         match self {
-            Self::Sync(access) => access.read().unwrap().readv(buf, offset),
+            Self::Sync(access) | Self::SharedWrites(access) => {
+                access.read().unwrap().readv(buf, offset)
+            }
             Self::AsyncRaw { access, .. } => access.read().unwrap().readv(buf, offset),
         }
     }
@@ -150,20 +166,21 @@ impl DiskBackend {
     pub(crate) fn writev(&self, buf: IoVector<'_>, offset: u64) -> io::Result<()> {
         match self {
             Self::Sync(access) => access.write().unwrap().writev(buf, offset),
+            Self::SharedWrites(access) => access.read().unwrap().writev(buf, offset),
             Self::AsyncRaw { access, .. } => access.write().unwrap().writev(buf, offset),
         }
     }
 
     pub(crate) fn flush(&self) -> io::Result<()> {
         match self {
-            Self::Sync(access) => access.write().unwrap().flush(),
+            Self::Sync(access) | Self::SharedWrites(access) => access.write().unwrap().flush(),
             Self::AsyncRaw { access, .. } => access.write().unwrap().flush(),
         }
     }
 
     pub(crate) fn sync(&self) -> io::Result<()> {
         match self {
-            Self::Sync(access) => access.write().unwrap().sync(),
+            Self::Sync(access) | Self::SharedWrites(access) => access.write().unwrap().sync(),
             Self::AsyncRaw { access, .. } => access.write().unwrap().sync(),
         }
     }
@@ -173,7 +190,9 @@ impl DiskBackend {
     #[allow(clippy::readonly_write_lock)]
     fn grow(&self, bytes: u64) -> io::Result<()> {
         let access = match self {
-            Self::Sync(access) | Self::AsyncRaw { access, .. } => access,
+            Self::Sync(access) | Self::SharedWrites(access) | Self::AsyncRaw { access, .. } => {
+                access
+            }
         };
         let access = access.write().unwrap();
         access.resize_grow(bytes, imago::format::PreallocateMode::Zero)?;
@@ -183,14 +202,18 @@ impl DiskBackend {
 
     pub(crate) fn write_zeroes(&self, offset: u64, length: u64) -> io::Result<()> {
         match self {
-            Self::Sync(access) => access.write().unwrap().write_zeroes(offset, length),
+            Self::Sync(access) | Self::SharedWrites(access) => {
+                access.write().unwrap().write_zeroes(offset, length)
+            }
             Self::AsyncRaw { access, .. } => access.write().unwrap().write_zeroes(offset, length),
         }
     }
 
     pub(crate) fn discard_to_zero(&self, offset: u64, length: u64) -> io::Result<()> {
         match self {
-            Self::Sync(access) => access.write().unwrap().discard_to_zero(offset, length),
+            Self::Sync(access) | Self::SharedWrites(access) => {
+                access.write().unwrap().discard_to_zero(offset, length)
+            }
             Self::AsyncRaw { access, .. } => {
                 access.write().unwrap().discard_to_zero(offset, length)
             }
@@ -199,7 +222,9 @@ impl DiskBackend {
 
     pub(crate) fn discard_to_any(&self, offset: u64, length: u64) -> io::Result<()> {
         match self {
-            Self::Sync(access) => access.write().unwrap().discard_to_any(offset, length),
+            Self::Sync(access) | Self::SharedWrites(access) => {
+                access.write().unwrap().discard_to_any(offset, length)
+            }
             Self::AsyncRaw { access, .. } => access.write().unwrap().discard_to_any(offset, length),
         }
     }
@@ -456,6 +481,24 @@ pub(crate) fn open_disk_format(
         .filename(path)
         .direct(direct_io);
     let file_opts = file_opts.relaxed_sync(relaxed_sync);
+    // A disk with a `.nbd` descriptor beside it is served over NBD on a Unix
+    // socket (see `nbd`).
+    #[cfg(unix)]
+    if let Some(descriptor) = super::nbd::descriptor_for(std::path::Path::new(path)) {
+        if !matches!(format, ImageType::Raw) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "a disk served over NBD is raw",
+            ));
+        }
+        let storage: Box<dyn DynStorage> = Box::new(super::nbd::NbdStorage::open(&descriptor)?);
+        let backend = Arc::new(DiskBackend::SharedWrites(RwLock::new(
+            SyncFormatAccess::new(Raw::<Box<dyn DynStorage>>::open_image_sync(
+                storage, writable,
+            )?)?,
+        )));
+        return Ok((backend, 4096));
+    }
     // A disk smolvm wrote a `.lazydisk` descriptor for is served from a stored
     // checkpoint as the guest touches it (see `lazy`).
     #[cfg(unix)]

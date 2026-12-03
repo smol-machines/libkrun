@@ -4,6 +4,8 @@
 pub mod device;
 #[cfg(unix)]
 pub mod lazy;
+#[cfg(unix)]
+pub mod nbd;
 mod worker;
 
 pub use self::device::{Block, BlockState, CacheType, create_overlay};
