@@ -114,6 +114,8 @@ pub(crate) enum DiskBackend {
     /// accessor as reads do and the worker's lanes run both at once. Each
     /// request there is a round trip, and one at a time would make a guest
     /// that queues thirty-two wait for thirty-two round trips.
+    // Made only for a disk served over a socket, which Windows has none of.
+    #[cfg_attr(not(unix), allow(dead_code))]
     SharedWrites(RwLock<SyncFormatAccess<Box<dyn DynStorage>>>),
     AsyncRaw {
         access: RwLock<SyncFormatAccess<Box<dyn DynStorage>>>,
@@ -123,6 +125,7 @@ pub(crate) enum DiskBackend {
 
 impl DiskBackend {
     /// Whether writes may run at once with reads and with each other.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn shares_writes(&self) -> bool {
         matches!(self, Self::SharedWrites(_))
     }
