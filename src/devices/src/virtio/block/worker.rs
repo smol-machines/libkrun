@@ -766,9 +766,19 @@ impl BlockWorker {
         };
         let reads = batch
             .iter()
-            .filter(|(_, header, _, _)| on_lanes(header.request_type))
+            .filter(|(_, header, _, _)| header.request_type == VIRTIO_BLK_T_IN)
             .count();
-        let use_lanes = reads > 1 || self.lanes.as_ref().is_some_and(|l| l.in_flight > 0);
+        let writes = batch
+            .iter()
+            .filter(|(_, header, _, _)| shared_writes && header.request_type == VIRTIO_BLK_T_OUT)
+            .count();
+        // A lane costs a hand to another thread and back. Reads take it from two
+        // at once, as before. With writes among them it takes three: a guest
+        // that writes and then flushes sends one or two at a time (the data,
+        // its journal), and on lanes each such flush was a quarter slower
+        // (1,065-1,746 synced writes a second against 1,520-2,344 inline).
+        let use_lanes =
+            reads > 1 || reads + writes > 2 || self.lanes.as_ref().is_some_and(|l| l.in_flight > 0);
         for (index, header, mut reader, mut writer) in batch {
             if use_lanes && on_lanes(header.request_type) {
                 // SAFETY: the reader and the writer only hold slices of the
