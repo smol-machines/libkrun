@@ -31,7 +31,8 @@ use imago::storage::drivers::CommonStorageHelper;
 use serde::Deserialize;
 
 const DESCRIPTOR_SUFFIX: &str = ".nbd";
-const CONNECTIONS: usize = 4;
+/// As many as the worker has lanes, and one for a request it makes itself.
+const CONNECTIONS: usize = 17;
 /// How long a request keeps trying to reach a daemon that has gone away.
 const RECONNECT_FOR: Duration = Duration::from_secs(120);
 
@@ -237,8 +238,12 @@ impl NbdStorage {
         out: &mut [u8],
         length: u32,
     ) -> io::Result<()> {
-        let slot = &self.connections[self.next.fetch_add(1, Ordering::Relaxed) % CONNECTIONS];
-        let mut held = slot.lock().unwrap();
+        // A connection nobody is using, if there is one: a request does not
+        // wait behind another while a connection stands idle.
+        let first = self.next.fetch_add(1, Ordering::Relaxed);
+        let mut held = (0..CONNECTIONS)
+            .find_map(|i| self.connections[(first + i) % CONNECTIONS].try_lock().ok())
+            .unwrap_or_else(|| self.connections[first % CONNECTIONS].lock().unwrap());
         let started = Instant::now();
         loop {
             if held.is_none() {
