@@ -456,6 +456,24 @@ pub(crate) fn open_disk_format(
         .filename(path)
         .direct(direct_io);
     let file_opts = file_opts.relaxed_sync(relaxed_sync);
+    // A disk with a `.nbd` descriptor beside it is served over NBD on a Unix
+    // socket (see `nbd`).
+    #[cfg(unix)]
+    if let Some(descriptor) = super::nbd::descriptor_for(std::path::Path::new(path)) {
+        if !matches!(format, ImageType::Raw) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "a disk served over NBD is raw",
+            ));
+        }
+        let storage: Box<dyn DynStorage> = Box::new(super::nbd::NbdStorage::open(&descriptor)?);
+        let backend = disk_backend(
+            Raw::<Box<dyn DynStorage>>::open_image_sync(storage, writable)?,
+            BlockIoEngine::Sync,
+            None,
+        )?;
+        return Ok((backend, 4096));
+    }
     // A disk smolvm wrote a `.lazydisk` descriptor for is served from a stored
     // checkpoint as the guest touches it (see `lazy`).
     #[cfg(unix)]
