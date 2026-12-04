@@ -877,6 +877,8 @@ impl Image {
             // reservation, including already-installed file views.
             unsafe { map_extent_data(base, extent, dense)? };
         }
+        // SAFETY: the reservation made above, which this scope owns.
+        unsafe { keep_small_pages(base, self.len)? };
         Ok(Instance {
             memory,
             image: self.clone(),
@@ -932,6 +934,27 @@ fn private_page_ranges(
         }
     }
     Ok(dirty)
+}
+
+/// Keep layered RAM in pages of the host's base size. Where the host gives
+/// transparent huge pages to every mapping (the default on Debian, Fedora and
+/// Arch; Ubuntu gives them only on request), the first write to the anonymous
+/// memory over an image's hole took a huge page: one 4 KiB write made 2 MiB
+/// private to the machine, which each branch then paid in memory and each
+/// capture copied. A layered machine exists to share what it has not written.
+///
+/// # Safety
+/// `base .. base + len` must be a mapping the caller owns.
+unsafe fn keep_small_pages(base: *mut u8, len: usize) -> io::Result<()> {
+    // SAFETY: advice on the caller's own mapping; it changes no contents.
+    if unsafe { libc::madvise(base.cast(), len, libc::MADV_NOHUGEPAGE) } < 0 {
+        let error = io::Error::last_os_error();
+        // A kernel built without transparent huge pages has none to refuse.
+        if error.raw_os_error() != Some(libc::EINVAL) {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 /// Map the parts of `extent` whose backing holds data, copy-on-write, over
@@ -1193,6 +1216,9 @@ impl Instance {
                 map_extent_data(base, extent, false)?;
             }
         }
+        // The mappings just made are new ones and carry no advice.
+        // SAFETY: this instance owns the full reservation.
+        unsafe { keep_small_pages(base, self.image.len)? };
         self.image = image;
         Ok(())
     }
