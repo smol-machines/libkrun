@@ -989,6 +989,39 @@ fn handle_finish_save_stream<W: Write>(dir: &str, stream: &mut W) -> String {
 
 /// Metadata is a captured-state handoff, not a durable completion marker.
 /// The final reply follows successful RAM output and metadata persistence.
+/// FINISH_SAVE_SPARSE for RAM restored from an image: only what has changed
+/// since the image file `base` (device, inode) when the RAM is layered over
+/// it, and the whole sparse stream otherwise.
+#[cfg(all(snapshot_supported, target_os = "linux", target_arch = "x86_64"))]
+fn handle_finish_save_delta<W: Write>(dir: &str, base: (u64, u64), stream: &mut W) -> String {
+    let Some(result) = PREPARED_SAVES.finish(dir, |prepared| {
+        let state = prepared.checkpoint.serialize();
+        let write_header = |descs: &[vmm::snapshot::MemoryRegionDesc], output: &mut W| {
+            let layout = encode_portable_manifest(descs);
+            write_checkpoint_stream_header(output, &state, &layout)
+        };
+        prepared
+            .memory
+            .finish_delta_stream_with_header(stream, base, write_header)
+            .map_err(|error| format!("stream changed retained RAM: {error}"))
+            .and_then(|descs| {
+                publish_portable_save(
+                    std::path::Path::new(dir),
+                    None,
+                    prepared.checkpoint,
+                    &descs,
+                    true,
+                )
+            })
+    }) else {
+        return "ERR ENOENT no prepared durable save\n".to_string();
+    };
+    match result {
+        Ok((bytes, regions)) => format!("OK saved ({bytes} bytes, {regions} regions)\n"),
+        Err(error) => format!("ERR EIO {error}\n"),
+    }
+}
+
 #[cfg(all(
     snapshot_supported,
     any(
@@ -2002,6 +2035,7 @@ fn lazy_ram_unready(verb: &str) -> Option<String> {
             | "FINISH_SAVE"
             | "FINISH_SAVE_STREAM"
             | "FINISH_SAVE_SPARSE"
+            | "FINISH_SAVE_DELTA"
             | "FORK"
             | "FORK_CONTINUE"
             | "FORK_CONTINUE_PAGED"
@@ -2120,6 +2154,16 @@ fn handle_control_stream(mut stream: ControlStream, vmm: &Arc<Mutex<vmm::Vmm>>) 
                     )
                 ))]
                 "SAVE_SPARSE_CAPABILITIES" => "OK sparse-stream-v1 ownership-v1\n".to_string(),
+                // FINISH_SAVE_DELTA <dev> <ino> <dir>: as FINISH_SAVE_SPARSE, but of
+                // RAM restored from the image file with that device and inode
+                // only what has changed since (the stream then begins SMOLRSD1).
+                #[cfg(all(
+                    snapshot_supported,
+                    deferred_stream_supported,
+                    target_os = "linux",
+                    target_arch = "x86_64"
+                ))]
+                "SAVE_DELTA_CAPABILITIES" => "OK delta-stream-v1\n".to_string(),
                 // PREPARE_SAVE_HELD reads RAM in place, without rebasing it, for a
                 // guest with device windows (virtio-fs DAX mappings stay intact).
                 #[cfg(all(snapshot_supported, deferred_stream_supported, target_os = "linux"))]
@@ -2266,12 +2310,30 @@ fn handle_control_stream(mut stream: ControlStream, vmm: &Arc<Mutex<vmm::Vmm>>) 
                     return;
                 }
                 #[cfg(all(snapshot_supported, deferred_stream_supported))]
-                "FINISH_SAVE" | "FINISH_SAVE_STREAM" | "FINISH_SAVE_SPARSE" => {
+                "FINISH_SAVE" | "FINISH_SAVE_STREAM" | "FINISH_SAVE_SPARSE" | "FINISH_SAVE_DELTA" => {
                     // RAM persistence can take seconds for large resident
                     // guests. Keep the control listener available so a resumed
                     // source can fork, checkpoint again, or answer health
                     // probes while this caller waits for durable completion.
-                    let dir = _arg.to_string();
+                    // A delta names the image first: its device and inode.
+                    let (delta_base, dir) = if verb == "FINISH_SAVE_DELTA" {
+                        let mut words = _arg.splitn(3, ' ');
+                        let base = words
+                            .next()
+                            .and_then(|dev| dev.parse::<u64>().ok())
+                            .zip(words.next().and_then(|ino| ino.parse::<u64>().ok()));
+                        match (base, words.next()) {
+                            (Some(base), Some(dir)) => (Some(base), dir.to_string()),
+                            _ => {
+                                let _ = stream.write_all(
+                                    b"ERR EINVAL expected: FINISH_SAVE_DELTA <dev> <ino> <dir>\n",
+                                );
+                                return;
+                            }
+                        }
+                    } else {
+                        (None, _arg.to_string())
+                    };
                     let send_memory = verb == "FINISH_SAVE_STREAM";
                     let sparse_memory = verb == "FINISH_SAVE_SPARSE";
                     let stream = Arc::new(Mutex::new(Some(stream)));
@@ -2280,7 +2342,17 @@ fn handle_control_stream(mut stream: ControlStream, vmm: &Arc<Mutex<vmm::Vmm>>) 
                         .name("krun durable save".into())
                         .spawn(move || {
                             if let Some(mut stream) = worker_stream.lock().unwrap().take() {
-                                let response = if sparse_memory {
+                                let response = if let Some(base) = delta_base {
+                                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                                    {
+                                        handle_finish_save_delta(&dir, base, &mut stream)
+                                    }
+                                    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+                                    {
+                                        let _ = base;
+                                        "ERR ENOTSUP delta save is unavailable\n".to_string()
+                                    }
+                                } else if sparse_memory {
                                     #[cfg(any(
                                         all(target_os = "linux", target_arch = "x86_64"),
                                         all(target_os = "macos", target_arch = "aarch64")
