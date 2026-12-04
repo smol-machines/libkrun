@@ -438,11 +438,15 @@ impl Generation {
     }
 
     fn check_limits(&self) -> io::Result<()> {
+        self.check_limits_within(65536)
+    }
+
+    fn check_limits_within(&self, extents: usize) -> io::Result<()> {
         let mut count = 0;
         let mut files = std::collections::HashSet::new();
         for image in &self.regions {
             count += image.extents.len();
-            if count > 65536 {
+            if count > extents {
                 return Err(invalid("layered RAM extent budget exceeded"));
             }
             for extent in &image.extents {
@@ -525,6 +529,20 @@ impl Generation {
         self.capture_quiesced_within(memory, excluded, CompactLimits::DEFAULT)
     }
 
+    /// Capture for a save after which the machine stops: the generation is
+    /// written out and never mapped, by this VMM or any other, so nothing
+    /// bounds its extents but the stream that lists them, and no unchanged
+    /// page is copied to keep them few. It can be saved
+    /// ([`Self::write_delta_stream`], [`Self::write_to`]) and nothing else:
+    /// it is not checked against what a mapping or a manifest can hold.
+    pub(crate) fn capture_quiesced_unmapped(
+        &self,
+        memory: &GuestMemoryMmap,
+        excluded: &[u64],
+    ) -> io::Result<(Self, usize)> {
+        self.capture_quiesced_within(memory, excluded, CompactLimits::UNMAPPED)
+    }
+
     /// Capture with each private region given its share of `limits`, in
     /// proportion to its size.
     fn capture_quiesced_within(
@@ -559,7 +577,7 @@ impl Generation {
             regions.push(next);
         }
         let next = Self { regions };
-        next.check_limits()?;
+        next.check_limits_within(limits.trigger.max(65536))?;
         Ok((next, copied))
     }
 
@@ -655,7 +673,7 @@ impl Generation {
             }
             region_base += image.len as u64;
         }
-        Ok((changed.len() <= 65536).then_some(changed))
+        Ok((changed.len() <= DELTA_STREAM_EXTENTS).then_some(changed))
     }
 
     /// Whether [`Self::write_delta_stream`] can describe this generation.
@@ -1503,6 +1521,14 @@ impl CompactLimits {
         files: COMPACT_FILES,
     };
 
+    /// For a generation that is saved and never mapped: as many extents as a
+    /// delta stream lists, and the same bound on backing files.
+    const UNMAPPED: Self = Self {
+        trigger: DELTA_STREAM_EXTENTS,
+        goal: DELTA_STREAM_EXTENTS,
+        files: COMPACT_FILES,
+    };
+
     /// This region's share of the limits, in proportion to its size.
     fn share(self, len: usize, private_len: u128) -> Self {
         let share = |total: usize, floor: usize| {
@@ -1526,6 +1552,12 @@ const COMPACT_FILES: usize = 512;
 /// 65536 extents is refused outright, so stay well below both that limit and
 /// the kernel's default per-process mapping limit.
 const COMPACT_TRIGGER: usize = 32768;
+
+/// The most extents a delta stream lists (`SMOLRSD1`; its reader holds the
+/// same bound): 16 bytes of map for each, so 64 MiB of map at most. Changed
+/// pages alternate with unchanged ones at worst, so a generation of this many
+/// extents has at most half of them changed.
+const DELTA_STREAM_EXTENTS: usize = 1 << 22;
 
 /// Extents left after a compaction. The gap to `COMPACT_TRIGGER` lets a
 /// machine branch several times before the next compaction copies anything.
@@ -1812,6 +1844,67 @@ fn capture_uses_the_embedder_pagemap_once_the_process_is_not_dumpable() {
     let (_, copied) = generation.capture_quiesced(&memory).unwrap();
     assert_eq!(copied, host_page_size());
     drop(pagemap);
+}
+
+/// A capture that is only written out copies the pages the guest wrote and
+/// no others, however scattered: the compaction that keeps a generation
+/// mappable would copy what lies between them. It leaves the machine's RAM as
+/// it was, so the same pages are there for the next capture.
+#[test]
+fn a_capture_to_save_and_stop_copies_only_what_was_written() {
+    use crate::snapshot::MemoryRegionDesc;
+    use std::os::unix::fs::MetadataExt;
+    let page = host_page_size();
+    let size = 256 * page;
+    let file = crate::builder::create_guest_ram_memfd(size).unwrap();
+    file.write_all_at(&vec![7; size], 0).unwrap();
+    let base = (file.metadata().unwrap().dev(), file.metadata().unwrap().ino());
+    let generation = Generation::from_immutable_file(
+        &[MemoryRegionDesc {
+            gpa: 0,
+            len: size as u64,
+        }],
+        &file,
+    )
+    .unwrap();
+    let memory = generation.restore().unwrap();
+    // Every fourth page: 64 runs with 63 gaps of three pages between them.
+    for index in (0..256).step_by(4) {
+        memory
+            .write_slice(&vec![index as u8; page], GuestAddress((index * page) as u64))
+            .unwrap();
+    }
+    let tight = CompactLimits {
+        trigger: 16,
+        goal: 8,
+        files: COMPACT_FILES,
+    };
+    let (compacted, copied) = generation
+        .capture_quiesced_within(&memory, &[], tight)
+        .unwrap();
+    assert!(copied > 200 * page, "kept mappable, it copies the gaps");
+    let mut stream = Vec::new();
+    assert_eq!(
+        compacted.write_delta_stream(base, &mut stream).unwrap(),
+        copied as u64
+    );
+
+    for _ in 0..2 {
+        let (saved, copied) = generation.capture_quiesced_unmapped(&memory, &[]).unwrap();
+        assert_eq!(copied, 64 * page);
+        let mut stream = Vec::new();
+        assert_eq!(
+            saved.write_delta_stream(base, &mut stream).unwrap(),
+            64 * page as u64,
+            "the written pages and no others"
+        );
+        assert_eq!(u32::from_le_bytes(stream[16..20].try_into().unwrap()), 65);
+        let mut whole = Vec::new();
+        saved.write_to(&mut whole).unwrap();
+        let mut seen = vec![0; size];
+        memory.read_slice(&mut seen, GuestAddress(0)).unwrap();
+        assert!(whole == seen, "what is saved is what the machine holds");
+    }
 }
 
 /// A save of only the changes lists exactly what was written since the
