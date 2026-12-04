@@ -882,7 +882,7 @@ fn handle_save_frozen(vmm: &Arc<Mutex<vmm::Vmm>>, dir: &str) -> String {
 /// source is paused. The caller stages disk state, resumes the VM, and then
 /// sends `FINISH_SAVE` to write the retained generation.
 #[cfg(all(snapshot_supported, deferred_stream_supported))]
-fn handle_prepare_save(vmm: &Arc<Mutex<vmm::Vmm>>, dir: &str, held: bool) -> String {
+fn handle_prepare_save(vmm: &Arc<Mutex<vmm::Vmm>>, dir: &str, verb: &str) -> String {
     if dir.is_empty() {
         return "ERR EINVAL snapshot dir required\n".to_string();
     }
@@ -896,10 +896,13 @@ fn handle_prepare_save(vmm: &Arc<Mutex<vmm::Vmm>>, dir: &str, held: bool) -> Str
 
     let capture = {
         let mut vmm = vmm.lock().unwrap();
-        if held {
-            vmm.checkpoint_frozen_held_sparse(&dir_path)
-        } else {
-            vmm.checkpoint_frozen_deferred_sparse(&dir_path)
+        match verb {
+            #[cfg(target_os = "linux")]
+            "PREPARE_SAVE_STOPPING" => vmm.checkpoint_frozen_stopping_sparse(&dir_path),
+            "PREPARE_SAVE_HELD" => vmm.checkpoint_frozen_held_sparse(&dir_path),
+            #[cfg(not(target_os = "linux"))]
+            "PREPARE_SAVE_STOPPING" => vmm.checkpoint_frozen_held_sparse(&dir_path),
+            _ => vmm.checkpoint_frozen_deferred_sparse(&dir_path),
         }
     };
     let (checkpoint, memory) = match capture {
@@ -2031,6 +2034,7 @@ fn lazy_ram_unready(verb: &str) -> Option<String> {
             | "SAVE_FROZEN"
             | "PREPARE_SAVE"
             | "PREPARE_SAVE_HELD"
+            | "PREPARE_SAVE_STOPPING"
             | "PREPARE_SAVE_LAYERED"
             | "FINISH_SAVE"
             | "FINISH_SAVE_STREAM"
@@ -2292,8 +2296,14 @@ fn handle_control_stream(mut stream: ControlStream, vmm: &Arc<Mutex<vmm::Vmm>>) 
                 // PREPARE_SAVE_HELD is PREPARE_SAVE for a caller that keeps
                 // the VM paused until FINISH_SAVE* and then stops it, so RAM
                 // that cannot be retained as a generation is read in place.
-                "PREPARE_SAVE" | "PREPARE_SAVE_HELD" | "PREPARE_SAVE_LAYERED" => {
-                    let response = handle_prepare_save(vmm, _arg, verb == "PREPARE_SAVE_HELD");
+                // PREPARE_SAVE_STOPPING is PREPARE_SAVE_HELD for a caller
+                // that stops the VM once the save is written, and writes it
+                // with FINISH_SAVE_DELTA: layered RAM
+                // is captured only to be written, so no unchanged page is
+                // copied to keep its extents few enough to map.
+                "PREPARE_SAVE" | "PREPARE_SAVE_HELD" | "PREPARE_SAVE_STOPPING"
+                | "PREPARE_SAVE_LAYERED" => {
+                    let response = handle_prepare_save(vmm, _arg, &verb);
                     if let Err(error) = write_prepared_save_reply(&mut stream, &response, || {
                         // The control listener is serial: no later command can
                         // consume this preparation before reply delivery ends.

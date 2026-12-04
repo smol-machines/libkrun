@@ -685,7 +685,7 @@ fn paused_vm_with_failed_ram_mapping_cannot_capture_or_rearm() {
     };
     for _ in 0..3 {
         assert!(vmm.pause().is_err());
-        assert!(vmm.capture_layered_ram().is_err());
+        assert!(vmm.capture_layered_ram(false).is_err());
         assert!(vmm.resume().is_err());
         vmm.rearm_devices();
         assert!(vmm.devices_quiesced);
@@ -805,11 +805,27 @@ impl Vmm {
     }
 
     #[cfg(target_os = "linux")]
-    fn capture_layered_ram(&mut self) -> Result<Option<layered_restore::Generation>> {
+    ///
+    /// `stopping` is for a save after which the machine stops: the capture is
+    /// only written out, so it copies the pages the guest wrote and no others
+    /// (it is not compacted for mapping), and this VMM keeps the generation
+    /// and the mappings it has. Were the machine resumed after all, its RAM is
+    /// as it was before the capture.
+    fn capture_layered_ram(
+        &mut self,
+        stopping: bool,
+    ) -> Result<Option<layered_restore::Generation>> {
         self.ensure_ram_mapping_valid()?;
         let Some(current) = &self.layered_ram else {
             return Ok(None);
         };
+        if stopping {
+            let (next, copied) = current
+                .capture_quiesced_unmapped(&self.guest_memory, &self.layered_device_regions)
+                .map_err(|error| Error::Snapshot(format!("capture modified RAM pages: {error}")))?;
+            log::debug!("captured layered RAM to save and stop: {copied} private bytes copied");
+            return Ok(Some(next));
+        }
         let (next, copied) = current
             .capture_quiesced_excluding(&self.guest_memory, &self.layered_device_regions)
             .map_err(|error| Error::Snapshot(format!("capture modified RAM pages: {error}")))?;
@@ -1712,7 +1728,7 @@ impl Vmm {
         let capture = (|| {
             self.quiesce_devices()?;
             let generation = self
-                .capture_layered_ram()?
+                .capture_layered_ram(false)?
                 .ok_or_else(|| Error::Snapshot("VM has no layered RAM".to_string()))?;
             self.capture_paused(|_| {
                 snapshot::DeferredMemorySave::from_layered(generation).finish(mem_out)
@@ -1757,7 +1773,7 @@ impl Vmm {
         &mut self,
         generation_dir: &std::path::Path,
     ) -> Result<(VmCheckpoint, snapshot::DeferredMemorySave)> {
-        self.checkpoint_frozen_deferred_sparse_with(generation_dir, false)
+        self.checkpoint_frozen_deferred_sparse_with(generation_dir, false, false)
     }
 
     /// [`Self::checkpoint_frozen_deferred_sparse`] for a caller that keeps the
@@ -1769,7 +1785,19 @@ impl Vmm {
         &mut self,
         generation_dir: &std::path::Path,
     ) -> Result<(VmCheckpoint, snapshot::DeferredMemorySave)> {
-        self.checkpoint_frozen_deferred_sparse_with(generation_dir, true)
+        self.checkpoint_frozen_deferred_sparse_with(generation_dir, true, false)
+    }
+
+    /// [`Self::checkpoint_frozen_held_sparse`] for a caller that stops the VM
+    /// once the save is written: layered RAM is captured to be written and
+    /// nothing else (see `capture_layered_ram`), which copies only the pages
+    /// the guest wrote however scattered they are.
+    #[cfg(all(snapshot_supported, deferred_stream_supported, target_os = "linux"))]
+    pub fn checkpoint_frozen_stopping_sparse(
+        &mut self,
+        generation_dir: &std::path::Path,
+    ) -> Result<(VmCheckpoint, snapshot::DeferredMemorySave)> {
+        self.checkpoint_frozen_deferred_sparse_with(generation_dir, true, true)
     }
 
     #[cfg(all(snapshot_supported, deferred_stream_supported))]
@@ -1778,6 +1806,7 @@ impl Vmm {
         generation_dir: &std::path::Path,
         // Only Linux can fall back to reading a held VM's RAM in place.
         #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] held: bool,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] stopping: bool,
     ) -> Result<(VmCheckpoint, snapshot::DeferredMemorySave)> {
         self.pause()?;
         let capture = (|| {
@@ -1790,7 +1819,7 @@ impl Vmm {
                 .map_err(Error::Vm)?;
             let devices = self.snapshot_devices();
             #[cfg(target_os = "linux")]
-            let layered_generation = self.capture_layered_ram()?;
+            let layered_generation = self.capture_layered_ram(stopping)?;
             #[cfg(target_os = "linux")]
             let memory = if let Some(generation) = layered_generation {
                 snapshot::DeferredMemorySave::from_layered(generation)
@@ -2119,14 +2148,14 @@ impl Vmm {
             let vm_state = self.save_vm_state()?;
             let devices = self.snapshot_devices();
             #[cfg(all(target_os = "linux", fork_continue_supported, feature = "blk"))]
-            if !nested && let Some(generation) = self.capture_layered_ram()? {
+            if !nested && let Some(generation) = self.capture_layered_ram(false)? {
                 memory = ForkMemory::Layered(generation);
             }
             #[cfg(all(
                 target_os = "linux",
                 not(all(fork_continue_supported, feature = "blk"))
             ))]
-            if let Some(generation) = self.capture_layered_ram()? {
+            if let Some(generation) = self.capture_layered_ram(false)? {
                 memory = ForkMemory::Layered(generation);
             }
             // The source stays frozen, so copy its current RAM into a fresh
@@ -2244,7 +2273,7 @@ impl Vmm {
             let layered_generation = if nested {
                 None
             } else {
-                self.capture_layered_ram()?
+                self.capture_layered_ram(false)?
             };
             let nested_copy = if nested {
                 let copy = snapshot::start_fork_generation_copy_with_windows(
