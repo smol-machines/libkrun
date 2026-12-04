@@ -634,6 +634,78 @@ impl Generation {
             .collect()
     }
 
+    /// How many extents of this generation are not the image file `base`
+    /// (its device and inode) read in place: what a save of only the changes
+    /// since that image has to write. `None` when there are more than a
+    /// stream's map can list.
+    fn changed_extents(&self, base: (u64, u64)) -> io::Result<Option<Vec<(u64, &Extent)>>> {
+        use std::os::unix::fs::MetadataExt;
+        let mut changed = Vec::new();
+        let mut region_base = 0_u64;
+        for image in &self.regions {
+            for extent in &image.extents {
+                let at = region_base + extent.start as u64;
+                let metadata = extent.file.metadata()?;
+                // The image holds its regions one after another, as
+                // `from_immutable_file` reads them: an extent of that file at
+                // that place is the image's own bytes.
+                if (metadata.dev(), metadata.ino()) != base || extent.offset != at {
+                    changed.push((at, extent));
+                }
+            }
+            region_base += image.len as u64;
+        }
+        Ok((changed.len() <= 65536).then_some(changed))
+    }
+
+    /// Whether [`Self::write_delta_stream`] can describe this generation.
+    pub fn has_delta_stream(&self, base: (u64, u64)) -> io::Result<bool> {
+        Ok(self.changed_extents(base)?.is_some())
+    }
+
+    /// Write only what this generation holds beyond the image file `base`: the
+    /// sparse stream's layout under its own name (`SMOLRSD1`), listing every
+    /// extent that is not that file read in place and then their bytes, zeros
+    /// included. A reader lays them over a copy of the image; anything it does
+    /// not list is the image's. Returns the bytes written as data.
+    pub fn write_delta_stream<W: io::Write>(
+        &self,
+        base: (u64, u64),
+        output: &mut W,
+    ) -> io::Result<u64> {
+        let changed = self.changed_extents(base)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "too many changed RAM extents for a delta stream",
+            )
+        })?;
+        let logical: u64 = self.regions.iter().map(|image| image.len as u64).sum();
+        output.write_all(b"SMOLRSD1")?;
+        output.write_all(&logical.to_le_bytes())?;
+        output.write_all(&((changed.len() + 1) as u32).to_le_bytes())?;
+        for (at, extent) in &changed {
+            output.write_all(&at.to_le_bytes())?;
+            output.write_all(&((extent.end - extent.start) as u64).to_le_bytes())?;
+        }
+        output.write_all(&logical.to_le_bytes())?;
+        output.write_all(&0_u64.to_le_bytes())?;
+        let mut buffer = vec![0; 1024 * 1024];
+        let mut written = 0_u64;
+        for (_, extent) in &changed {
+            let mut offset = 0;
+            while offset < extent.end - extent.start {
+                let len = (extent.end - extent.start - offset).min(buffer.len());
+                extent
+                    .file
+                    .read_exact_at(&mut buffer[..len], extent.offset + offset as u64)?;
+                output.write_all(&buffer[..len])?;
+                offset += len;
+                written += len as u64;
+            }
+        }
+        Ok(written)
+    }
+
     pub fn write_sparse_to(&self, output: &mut File) -> io::Result<()> {
         use std::io::Seek;
         output.set_len(0)?;
@@ -1714,6 +1786,87 @@ fn capture_uses_the_embedder_pagemap_once_the_process_is_not_dumpable() {
     let (_, copied) = generation.capture_quiesced(&memory).unwrap();
     assert_eq!(copied, host_page_size());
     drop(pagemap);
+}
+
+/// A save of only the changes lists exactly what was written since the
+/// image, a page of zeros among it, and laid over a copy of the image gives
+/// the whole of what a full save writes.
+#[test]
+fn a_delta_stream_over_the_image_is_the_whole_generation() {
+    use crate::snapshot::MemoryRegionDesc;
+    use std::os::unix::fs::MetadataExt;
+    let page = host_page_size();
+    let size = 64 * page;
+    let file = crate::builder::create_guest_ram_memfd(size).unwrap();
+    for index in 0..64 {
+        file.write_all_at(&vec![index as u8 + 1; page], (index * page) as u64)
+            .unwrap();
+    }
+    let base = (file.metadata().unwrap().dev(), file.metadata().unwrap().ino());
+    let generation = Generation::from_immutable_file(
+        &[MemoryRegionDesc {
+            gpa: 0,
+            len: size as u64,
+        }],
+        &file,
+    )
+    .unwrap();
+    // Nothing written yet: nothing to save, and another file is no image of it.
+    let mut none = Vec::new();
+    assert_eq!(generation.write_delta_stream(base, &mut none).unwrap(), 0);
+    assert_eq!(&none[..8], b"SMOLRSD1");
+    assert_eq!(u32::from_le_bytes(none[16..20].try_into().unwrap()), 1);
+    let mut all = Vec::new();
+    let other = (base.0, base.1 + 1);
+    assert_eq!(
+        generation.write_delta_stream(other, &mut all).unwrap(),
+        size as u64
+    );
+
+    let memory = generation.restore().unwrap();
+    let write = |index: usize, byte: u8, pages: usize| {
+        memory
+            .write_slice(&vec![byte; pages * page], GuestAddress((index * page) as u64))
+            .unwrap();
+    };
+    write(3, 0x5a, 1);
+    write(7, 0, 1);
+    write(20, 0x11, 4);
+    let (next, copied) = generation.capture_quiesced(&memory).unwrap();
+    assert_eq!(copied, 6 * page);
+
+    let mut stream = Vec::new();
+    let written = next.write_delta_stream(base, &mut stream).unwrap();
+    assert_eq!(written, 6 * page as u64, "the changed pages and no others");
+    assert_eq!(&stream[..8], b"SMOLRSD1");
+    assert_eq!(
+        u64::from_le_bytes(stream[8..16].try_into().unwrap()),
+        size as u64
+    );
+    let count = u32::from_le_bytes(stream[16..20].try_into().unwrap()) as usize;
+    let range = |index: usize| {
+        let at = 20 + index * 16;
+        (
+            u64::from_le_bytes(stream[at..at + 8].try_into().unwrap()) as usize,
+            u64::from_le_bytes(stream[at + 8..at + 16].try_into().unwrap()) as usize,
+        )
+    };
+    assert_eq!(range(count - 1), (size, 0), "the map ends at the image's length");
+    // Laid over a copy of the image.
+    let mut image = vec![0; size];
+    file.read_exact_at(&mut image, 0).unwrap();
+    let mut data = 20 + count * 16;
+    for index in 0..count - 1 {
+        let (offset, len) = range(index);
+        image[offset..offset + len].copy_from_slice(&stream[data..data + len]);
+        data += len;
+    }
+    assert_eq!(data, stream.len());
+    let mut whole = Vec::new();
+    next.write_to(&mut whole).unwrap();
+    assert!(image == whole, "the image with the changes is the generation");
+    assert!(image[7 * page..8 * page].iter().all(|byte| *byte == 0));
+    assert!(image[8 * page..9 * page].iter().all(|byte| *byte == 9));
 }
 
 #[test]

@@ -2486,6 +2486,28 @@ impl DeferredMemorySave {
         self.finish_stream_mode(output, true, header, Some(socket))
     }
 
+    /// The sparse stream of only what changed since the image file `base`
+    /// (its device and inode) that this RAM was restored from, when the RAM
+    /// is a layered generation over that image; otherwise the whole sparse
+    /// stream, exactly as [`Self::finish_sparse_stream_with_header`] writes it.
+    /// The stream's first eight bytes say which: `SMOLRSD1` or `SMOLRSP1`.
+    pub fn finish_delta_stream_with_header<W: Write>(
+        self,
+        output: &mut W,
+        base: (u64, u64),
+        header: impl FnOnce(&[MemoryRegionDesc], &mut W) -> io::Result<()>,
+    ) -> io::Result<Vec<MemoryRegionDesc>> {
+        match self.generation {
+            DeferredLinuxGeneration::Layered(generation) if generation.has_delta_stream(base)? => {
+                let regions = generation.memory_regions();
+                header(&regions, output)?;
+                generation.write_delta_stream(base, output)?;
+                Ok(regions)
+            }
+            generation => Self { generation }.finish_stream_mode(output, true, header, None),
+        }
+    }
+
     fn finish_stream_mode<W: Write>(
         self,
         output: &mut W,
