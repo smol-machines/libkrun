@@ -1988,6 +1988,59 @@ fn a_delta_stream_over_the_image_is_the_whole_generation() {
     assert!(image[8 * page..9 * page].iter().all(|byte| *byte == 9));
 }
 
+/// A fork base that stays frozen is captured without being remapped (a vCPU
+/// running a nested guest refuses the remap). The capture alone must hold
+/// exactly the pages the source wrote over its generation, map for a clone
+/// like any generation, and leave the source's own memory as it was.
+#[test]
+fn a_capture_left_unmapped_by_its_source_serves_clones_its_writes() {
+    use crate::snapshot::MemoryRegionDesc;
+    let page = 4096;
+    let size = 32 * page;
+    let file = tempfile::tempfile().unwrap();
+    file.write_all_at(&vec![9u8; size], 0).unwrap();
+    let region = MemoryRegionDesc {
+        gpa: 0,
+        len: size as u64,
+    };
+    let generation = Generation::from_immutable_file(&[region], &file).unwrap();
+    let source = generation.restore().unwrap();
+    let write = |memory: &GuestMemoryMmap, index: usize, byte: u8, pages: usize| {
+        let at = GuestAddress((index * page) as u64);
+        memory.write_slice(&vec![byte; pages * page], at).unwrap();
+    };
+    let read = |memory: &GuestMemoryMmap, index: usize| {
+        let mut buf = vec![0u8; page];
+        let at = GuestAddress((index * page) as u64);
+        memory.read_slice(&mut buf, at).unwrap();
+        buf
+    };
+    write(&source, 3, 0x5a, 2);
+    write(&source, 20, 0x11, 1);
+
+    // Captured, and deliberately not rebased onto the new generation.
+    let (frozen, copied) = generation.capture_quiesced(&source).unwrap();
+    assert_eq!(copied, 3 * page, "only the pages the source wrote");
+
+    let clone = frozen.restore().unwrap();
+    assert_eq!(read(&clone, 3), vec![0x5a; page]);
+    assert_eq!(read(&clone, 4), vec![0x5a; page]);
+    assert_eq!(read(&clone, 20), vec![0x11; page]);
+    assert_eq!(
+        read(&clone, 0),
+        vec![9; page],
+        "unwritten pages are the base"
+    );
+    // The source still reads what it wrote, from its own mapping.
+    assert_eq!(read(&source, 3), vec![0x5a; page]);
+    assert_eq!(read(&source, 0), vec![9; page]);
+    // The clone is its own: its writes reach neither the source nor the
+    // captured generation another clone would map.
+    write(&clone, 3, 0x77, 1);
+    assert_eq!(read(&source, 3), vec![0x5a; page]);
+    assert_eq!(read(&frozen.restore().unwrap(), 3), vec![0x5a; page]);
+}
+
 #[test]
 fn a_capture_split_across_threads_copies_every_range_exactly() {
     use crate::snapshot::MemoryRegionDesc;

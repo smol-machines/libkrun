@@ -811,6 +811,29 @@ impl Vmm {
     /// (it is not compacted for mapping), and this VMM keeps the generation
     /// and the mappings it has. Were the machine resumed after all, its RAM is
     /// as it was before the capture.
+    /// Capture a layered source that stays frozen as a fork base: the pages
+    /// it wrote over its generation go into a new one its clones map, and its
+    /// own mappings are left alone. The remap a resumable source needs is the
+    /// step a vCPU running a nested guest refuses, since KVM holds some of its
+    /// pages by reference; without this a nested source copied every page
+    /// its guest had touched (7 GiB in 10 s for a source that wrote 1 GiB)
+    /// where the pages it wrote sufficed.
+    #[cfg(all(target_os = "linux", fork_continue_supported, feature = "blk"))]
+    fn capture_layered_ram_for_frozen_base(
+        &mut self,
+    ) -> Result<Option<layered_restore::Generation>> {
+        self.ensure_ram_mapping_valid()?;
+        let Some(current) = &self.layered_ram else {
+            return Ok(None);
+        };
+        let (next, copied) = current
+            .capture_quiesced_excluding(&self.guest_memory, &self.layered_device_regions)
+            .map_err(|error| Error::Snapshot(format!("capture modified RAM pages: {error}")))?;
+        log::debug!(
+            "captured layered RAM for a frozen nested source: {copied} private bytes copied"
+        );
+        Ok(Some(next))
+    }
     fn capture_layered_ram(
         &mut self,
         stopping: bool,
@@ -2149,6 +2172,13 @@ impl Vmm {
             let devices = self.snapshot_devices();
             #[cfg(all(target_os = "linux", fork_continue_supported, feature = "blk"))]
             if !nested && let Some(generation) = self.capture_layered_ram(false)? {
+                memory = ForkMemory::Layered(generation);
+            }
+            // A layered source running a nested guest cannot be remapped, but
+            // a frozen one never runs again and needs no remap: capture only
+            // the pages it wrote, as above, rather than copying all its RAM.
+            #[cfg(all(target_os = "linux", fork_continue_supported, feature = "blk"))]
+            if nested && let Some(generation) = self.capture_layered_ram_for_frozen_base()? {
                 memory = ForkMemory::Layered(generation);
             }
             #[cfg(all(
