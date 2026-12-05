@@ -2176,6 +2176,23 @@ fn handle_control_stream(mut stream: ControlStream, vmm: &Arc<Mutex<vmm::Vmm>>) 
                     Ok(()) => "OK paused\n".to_string(),
                     Err(e) => format!("ERR EIO {e}\n"),
                 },
+                // PAUSE_QUIESCED is PAUSE with every device's work done as well:
+                // nothing the guest has asked of a disk is still on its way.
+                // For a caller that copies a disk kept elsewhere at the instant
+                // a capture will then be of; the capture that follows finds the
+                // VM paused and its devices drained, and RESUME (its own, for a
+                // fork that continues) starts both again.
+                "PAUSE_QUIESCED" => {
+                    let mut vmm = vmm.lock().unwrap();
+                    match vmm.pause().and_then(|()| vmm.quiesce_devices()) {
+                        Ok(()) => "OK paused (devices quiesced)\n".to_string(),
+                        Err(e) => {
+                            // Not left paused on a boundary that was not reached.
+                            let _ = vmm.resume();
+                            format!("ERR EIO {e}\n")
+                        }
+                    }
+                }
                 "RESUME" => match vmm.lock().unwrap().resume() {
                     Ok(()) => "OK running\n".to_string(),
                     Err(e) => format!("ERR EIO {e}\n"),
