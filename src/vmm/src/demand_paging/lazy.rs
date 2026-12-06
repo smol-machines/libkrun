@@ -291,6 +291,13 @@ pub fn wait_complete() -> io::Result<()> {
     };
     if let Some(broker) = &shared.broker {
         while !shared.sealed.load(Ordering::Acquire) {
+            // A sealed memfd is complete: no broker needed to say so, which
+            // matters after the broker's serve restarted and forgot the token.
+            let seals = unsafe { libc::fcntl(shared.memfd.as_raw_fd(), libc::F_GET_SEALS) };
+            if seals >= 0 && seals & libc::F_SEAL_WRITE != 0 {
+                shared.sealed.store(true, Ordering::Release);
+                break;
+            }
             if broker.complete()? {
                 shared.sealed.store(true, Ordering::Release);
                 break;
@@ -957,6 +964,9 @@ mod tests {
         wait_complete().unwrap();
         let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
         assert!(seals & libc::F_SEAL_WRITE != 0, "the broker sealed it once complete");
+        // Sealed is complete without asking: the broker may be gone.
+        let _ = std::fs::remove_file(&socket);
+        wait_complete().unwrap();
         let mut base = vec![0_u8; data.len()];
         file.read_exact_at(&mut base, 0).unwrap();
         assert_eq!(base, data);
