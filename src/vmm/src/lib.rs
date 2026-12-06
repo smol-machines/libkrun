@@ -1831,6 +1831,9 @@ impl Vmm {
         #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] held: bool,
         #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] stopping: bool,
     ) -> Result<(VmCheckpoint, snapshot::DeferredMemorySave)> {
+        // Only Linux can hold a save it cannot retain as a generation.
+        #[cfg(not(target_os = "linux"))]
+        let _ = held;
         self.pause()?;
         let capture = (|| {
             self.quiesce_devices()?;
