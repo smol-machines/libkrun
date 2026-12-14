@@ -51,6 +51,9 @@ pub struct UnixProxy {
     /// the shutdown and marks that host→guest is done while guest→host still
     /// flows.
     local_read_shutdown: bool,
+    /// The guest shut down its send side while `tx_buf` still held output.
+    /// `flush_tx` shuts the host socket's write half once that output is out.
+    write_shutdown_pending: bool,
     /// Guest->host bytes buffered because the host socket was full (a stalled
     /// remote peer — #1093). Drained on EPOLLOUT; bounded by the guest's own
     /// vsock window since `tx_cnt` advances only for flushed bytes.
@@ -112,6 +115,7 @@ impl UnixProxy {
             rx_cnt: Wrapping(0),
             connect_retries: 0,
             local_read_shutdown: false,
+            write_shutdown_pending: false,
             tx_buf: VecDeque::new(),
             rx_paused: false,
         })
@@ -151,6 +155,7 @@ impl UnixProxy {
             path: Default::default(),
             connect_retries: 0,
             local_read_shutdown: false,
+            write_shutdown_pending: false,
             tx_buf: VecDeque::new(),
             rx_paused: false,
         }
@@ -379,6 +384,12 @@ impl UnixProxy {
                     return Err(());
                 }
             }
+        }
+        if self.write_shutdown_pending && self.tx_buf.is_empty() {
+            self.sock.shutdown(Shutdown::Write).map_err(|e| {
+                warn!("flush_tx: host write shutdown failed id={}: {e}", self.id);
+            })?;
+            self.write_shutdown_pending = false;
         }
         Ok(advanced)
     }
@@ -659,16 +670,19 @@ impl Proxy for UnixProxy {
         let recv_off = pkt.flags() & uapi::VSOCK_FLAGS_SHUTDOWN_RCV != 0;
         let send_off = pkt.flags() & uapi::VSOCK_FLAGS_SHUTDOWN_SEND != 0;
 
-        let how = if recv_off && send_off {
-            Shutdown::Both
-        } else if recv_off {
-            Shutdown::Read
-        } else {
-            Shutdown::Write
-        };
-
-        if let Err(e) = self.sock.shutdown(how) {
-            warn!("error sending shutdown to socket: {e}");
+        if recv_off && let Err(e) = self.sock.shutdown(Shutdown::Read) {
+            warn!("error shutting down socket receive half: {e}");
+        }
+        if send_off {
+            if self.tx_buf.is_empty() {
+                if let Err(e) = self.sock.shutdown(Shutdown::Write) {
+                    warn!("error shutting down socket send half: {e}");
+                }
+            } else {
+                // OUT stays armed while output is queued; flush_tx places
+                // the EOF after it.
+                self.write_shutdown_pending = true;
+            }
         }
         ProxyUpdate::default()
     }
@@ -1461,6 +1475,70 @@ mod tests {
         assert!(proxy.tx_buf.is_empty());
         assert_eq!(received, payload);
         assert_eq!(proxy.tx_cnt.0 as usize, payload.len());
+    }
+
+    #[test]
+    fn guest_shutdown_delivers_queued_output_before_eof() {
+        let both = uapi::VSOCK_FLAGS_SHUTDOWN_SEND | uapi::VSOCK_FLAGS_SHUTDOWN_RCV;
+        // (guest shutdown flags, host already half-closed its own send side)
+        for (flags, host_half_closed) in [
+            (uapi::VSOCK_FLAGS_SHUTDOWN_SEND, false),
+            (both, false),
+            (both, true),
+        ] {
+            let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x40000)]).unwrap();
+            let (tx, rx) = (
+                TestQueue::new(GuestAddress(0x1000), &mem, 8),
+                TestQueue::new(GuestAddress(0x4000), &mem, 8),
+            );
+            let (mut proxy, mut peer) = proxy_with_peer(&mem, &rx);
+            proxy.sock.set_send_buffer_size(4096).unwrap();
+            peer.set_recv_buffer_size(4096).unwrap();
+            peer.set_nonblocking(true).unwrap();
+            proxy.status = ProxyStatus::Connected;
+            if host_half_closed {
+                peer.shutdown(Shutdown::Write).unwrap();
+            }
+            let payload: Vec<u8> = (0..defs::MAX_PKT_BUF_SIZE)
+                .map(|n| (n % 251) as u8)
+                .collect();
+            mem.write_slice(&payload, GuestAddress(DATA)).unwrap();
+            let len = payload.len() as u32;
+            proxy.sendmsg(&tx_packet(&mem, &tx, len, len));
+            assert!(
+                !proxy.tx_buf.is_empty(),
+                "fixture must backpressure host output"
+            );
+
+            let mut pkt = tx_packet(&mem, &tx, 0, len);
+            pkt.set_flags(flags);
+            proxy.shutdown(&pkt);
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let mut received = Vec::new();
+            let mut buf = [0; 8192];
+            loop {
+                match peer.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => received.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "the host never saw EOF (flags {flags}, half-closed {host_half_closed})"
+                        );
+                        proxy.process_event(EventSet::OUT);
+                        std::thread::yield_now();
+                    }
+                    Err(e) => panic!("host read failed: {e}"),
+                }
+            }
+            assert_eq!(
+                received.len(),
+                payload.len(),
+                "the host saw EOF before the queued output (flags {flags}, half-closed {host_half_closed})"
+            );
+            assert_eq!(received, payload);
+        }
     }
 
     #[test]
