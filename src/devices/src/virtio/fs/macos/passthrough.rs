@@ -455,6 +455,16 @@ fn apply_host_permissions(file: &InodeHandle, mode: u32) {
     }
 }
 
+/// Give a file or directory the guest just made its permission bits on the
+/// host too, so a host tool sees the mode the guest created it with (git, for
+/// one, sets a script's mode at open and never chmods it). The host owner keeps
+/// read and write (and search on a directory), which the server needs to keep
+/// serving it to guest root; the guest reads its exact mode from the xattr.
+fn apply_host_permissions_at_create(file: &InodeHandle, mode: u32, directory: bool) {
+    let owner = if directory { 0o700 } else { 0o600 };
+    apply_host_permissions(file, (mode & 0o777) | owner);
+}
+
 /// Guest root may change ownership or permissions on a read-only inode. macOS
 /// nevertheless requires owner-write permission to update its override xattr.
 /// Temporarily grant only that bit to the host owner, and restore it even when
@@ -2368,6 +2378,9 @@ impl FileSystem for PassthroughFs {
 
             let written = (Some(ctx.uid), Some(ctx.gid), Some(mode & !umask));
             set_xattr_stat(&ihandle, None, written.0.zip(written.1), written.2)?;
+            if !self.cfg.override_stat {
+                apply_host_permissions_at_create(&ihandle, mode & !umask, true);
+            }
             self.lookup_as(parent, name, Some(written))
         } else {
             Err(linux_error(io::Error::last_os_error()))
@@ -2500,6 +2513,9 @@ impl FileSystem for PassthroughFs {
         if let Err(e) = set_xattr_stat(&ihandle, None, written.0.zip(written.1), written.2) {
             unsafe { libc::close(fd) };
             return Err(e);
+        }
+        if !self.cfg.override_stat {
+            apply_host_permissions_at_create(&ihandle, mode & !umask, false);
         }
 
         // Set security context
@@ -2974,6 +2990,10 @@ impl FileSystem for PassthroughFs {
             if let Err(e) = set_xattr_stat(&ihandle, None, written.0.zip(written.1), written.2) {
                 unsafe { libc::close(fd) };
                 return Err(e);
+            }
+            // Only a regular file is one on the host: other types live in the xattr.
+            if !self.cfg.override_stat && mode & libc::S_IFMT as u32 == libc::S_IFREG as u32 {
+                apply_host_permissions_at_create(&ihandle, mode & !umask, false);
             }
 
             unsafe { libc::close(fd) };
@@ -4964,6 +4984,117 @@ mod tests {
             let host = fs::metadata(root.join(name)).unwrap().permissions().mode();
             // The permission bits reach the host; setuid stays in the xattr.
             assert_eq!(host & 0o7777, mode & 0o777, "{name}: host mode");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // A file or directory the guest makes gets its permission bits on the host
+    // at once, with no chmod, so host git sees the executable bit a guest
+    // checkout set at open. The host owner keeps read and write; the guest
+    // reads its exact mode.
+    #[test]
+    fn what_the_guest_creates_has_its_permission_bits_on_the_host() {
+        use std::os::unix::fs::PermissionsExt;
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "libkrun-create-mode-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&root).unwrap();
+        let filesystem = PassthroughFs::new(
+            Config {
+                root_dir: root.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            Arc::new(InodeAllocator::new()),
+        )
+        .unwrap();
+        FileSystem::init(&filesystem, FsOptions::empty()).unwrap();
+        let context = Context {
+            uid: 1000,
+            gid: 1000,
+            pid: 0,
+        };
+        let host =
+            |name: &str| fs::metadata(root.join(name)).unwrap().permissions().mode() & 0o7777;
+        let guest = |entry: &Entry| u32::from(entry.attr.st_mode) & 0o7777;
+        let regular = libc::S_IFREG as u32;
+
+        // (name, mode asked for, umask, mode the guest reads, host mode)
+        for (name, mode, umask, reads, on_host) in [
+            ("plain", 0o666, 0o022, 0o644, 0o644),
+            ("script", 0o777, 0o022, 0o755, 0o755),
+            ("private", 0o666, 0o077, 0o600, 0o600),
+            ("object", 0o444, 0o022, 0o444, 0o644),
+            ("setuid", 0o4755, 0o022, 0o4755, 0o755),
+        ] {
+            let c = CString::new(name).unwrap();
+            let (entry, _, _) = FileSystem::create(
+                &filesystem,
+                context,
+                fuse::ROOT_ID,
+                &c,
+                regular | mode,
+                false,
+                libc::O_RDWR as u32,
+                umask,
+                Extensions::default(),
+            )
+            .unwrap();
+            assert_eq!(guest(&entry), reads, "{name}: guest mode");
+            assert_eq!(host(name), on_host, "{name}: host mode");
+        }
+
+        let c = CString::new("made").unwrap();
+        let entry = FileSystem::mknod(
+            &filesystem,
+            context,
+            fuse::ROOT_ID,
+            &c,
+            regular | 0o755,
+            0,
+            0o022,
+            Extensions::default(),
+        )
+        .unwrap();
+        assert_eq!(guest(&entry), 0o755);
+        assert_eq!(host("made"), 0o755);
+
+        // A FIFO is a regular file on the host: it keeps the owner-only mode.
+        let c = CString::new("fifo").unwrap();
+        FileSystem::mknod(
+            &filesystem,
+            context,
+            fuse::ROOT_ID,
+            &c,
+            libc::S_IFIFO as u32 | 0o666,
+            0,
+            0o022,
+            Extensions::default(),
+        )
+        .unwrap();
+        assert_eq!(host("fifo"), 0o600);
+
+        for (name, mode, reads, on_host) in [
+            ("dir", 0o777, 0o755, 0o755),
+            ("locked", 0o555, 0o555, 0o755),
+        ] {
+            let c = CString::new(name).unwrap();
+            let entry = FileSystem::mkdir(
+                &filesystem,
+                context,
+                fuse::ROOT_ID,
+                &c,
+                mode,
+                0o022,
+                Extensions::default(),
+            )
+            .unwrap();
+            assert_eq!(guest(&entry), reads, "{name}: guest mode");
+            assert_eq!(host(name), on_host, "{name}: host mode");
         }
         fs::remove_dir_all(root).unwrap();
     }
