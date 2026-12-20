@@ -179,6 +179,64 @@ fn queued_credit_precedes_tcp_data_carrying_newer_credit() {
 }
 
 #[test]
+fn a_stream_without_credit_asks_once_and_resumes_on_the_first_grant() {
+    let (mut proxy, listener) = connecting(Ipv4Addr::LOCALHOST.into(), true);
+    proxy.process_event(EventSet::OUT);
+    let (peer, _) = listener.unwrap().accept().unwrap();
+    proxy.rxq.lock().unwrap().clear();
+    let mem = proxy.mem.clone();
+    let rx = TestQueue::new(GuestAddress(0x4000), &mem, 8);
+    proxy.queue = Arc::new(Mutex::new(rx.create_queue()));
+    for i in 0..3 {
+        rx.dtable[i].set(0xa000 + i as u64 * 0x1000, 108, 2, 0);
+        rx.avail.ring[i].set(i as u16);
+    }
+    rx.avail.idx.set(3);
+    proxy.peer_buf_alloc = 4096;
+    proxy.rx_cnt = Wrapping(4096);
+    assert_eq!(peer.send(b"ok").unwrap(), 2);
+    let mut epoll = Epoll::new().unwrap();
+    epoll
+        .ctl(
+            ControlOperation::Add,
+            raw_handle(&proxy.sock),
+            &EpollEvent::new(EventSet::IN, 1),
+        )
+        .unwrap();
+    let mut events = [EpollEvent::default()];
+    assert_eq!(epoll.wait(1, 2000, &mut events).unwrap(), 1);
+    let op = |i: u64| mem.read_obj::<u16>(GuestAddress(0xa000 + i * 0x1000 + 30));
+
+    proxy.process_event(EventSet::IN);
+    assert_eq!(proxy.status, ProxyStatus::WaitingCreditUpdate);
+    assert_eq!(rx.used.idx.get(), 1);
+    assert_eq!(op(0).unwrap(), uapi::VSOCK_OP_CREDIT_REQUEST);
+
+    // The muxer drains the socket after every update. Replies that still
+    // grant nothing must not send another request or re-register the socket.
+    let (_memory, mut credit) = stream_fixture(Ipv4Addr::LOCALHOST.into());
+    credit.set_buf_alloc(4096).set_fwd_cnt(0);
+    for _ in 0..2 {
+        let update = proxy.update_peer_credit(&credit);
+        proxy.process_event(EventSet::IN);
+        assert_eq!(rx.used.idx.get(), 1);
+        assert_eq!(proxy.status, ProxyStatus::WaitingCreditUpdate);
+        assert!(update.polling.is_none());
+    }
+
+    credit.set_fwd_cnt(4096);
+    let update = proxy.update_peer_credit(&credit);
+    assert!(update.polling.unwrap().2.contains(EventSet::IN));
+    assert!(proxy.process_event(EventSet::IN).signal_queue);
+    assert_eq!(rx.used.idx.get(), 2);
+    assert_eq!(op(1).unwrap(), uapi::VSOCK_OP_RW);
+    let mut bytes = [0; 2];
+    mem.read_slice(&mut bytes, GuestAddress(0xb000 + 44))
+        .unwrap();
+    assert_eq!(&bytes, b"ok");
+}
+
+#[test]
 fn writable_connect_reports_pending_socket_error() {
     check_connect_result(EventSet::OUT, false);
 }

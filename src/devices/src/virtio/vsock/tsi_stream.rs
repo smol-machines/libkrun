@@ -1415,6 +1415,12 @@ impl Proxy for TsiStreamProxy {
         self.peer_buf_alloc = pkt.buf_alloc();
         self.peer_fwd_cnt = Wrapping(pkt.fwd_cnt());
 
+        // This stream already asked for credit: resuming on a reply that
+        // grants none would only read nothing and ask again.
+        if self.status == ProxyStatus::WaitingCreditUpdate && self.peer_avail_credit() == 0 {
+            return ProxyUpdate::default();
+        }
+
         self.status = ProxyStatus::Connected;
 
         self.rx_paused = self.local_read_shutdown;
