@@ -1919,13 +1919,38 @@ impl PassthroughFs {
         Ok((st, self.cfg.attr_timeout))
     }
 
-    fn grab_unlinked_fd(&self, parent_fd: RawFd, name: &CStr) -> io::Result<RawFd> {
-        let fd =
-            unsafe { libc::openat(parent_fd, name.as_ptr(), libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    /// Open the file whose entry `name` is about to go. `None` when another
+    /// hard link still names it: its volfs path keeps resolving, and macOS
+    /// kills an executable the host starts while a descriptor may write it.
+    fn grab_unlinked_fd(&self, parent_fd: RawFd, name: &CStr) -> io::Result<Option<RawFd>> {
+        // SAFETY: an all-zero stat is a valid value of the C struct.
+        let mut st: bindings::stat64 = unsafe { std::mem::zeroed() };
+        let res =
+            unsafe { libc::fstatat(parent_fd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) };
+        if res < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if st.st_mode & libc::S_IFMT == libc::S_IFREG && st.st_nlink > 1 {
+            return Ok(None);
+        }
+        // Later opens of the inode dup this descriptor, and a dup keeps its
+        // access mode: read-only only where the host refuses a writable open
+        // (a directory, a read-only file).
+        let open = |access| unsafe {
+            libc::openat(
+                parent_fd,
+                name.as_ptr(),
+                access | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        let mut fd = open(libc::O_RDWR);
+        if fd < 0 {
+            fd = open(libc::O_RDONLY);
+        }
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(fd)
+        Ok(Some(fd))
     }
 
     fn store_unlinked_fd(&self, unlinked_fd: RawFd) -> io::Result<bool> {
@@ -1981,7 +2006,7 @@ impl PassthroughFs {
         // to operate on it. Before unlinking the inode, grab a file descriptor so we can
         // still operate on it. This one will be closed on "forget_one".
         let unlinked_fd = match self.grab_unlinked_fd(fd, name) {
-            Ok(fd) => Some(fd),
+            Ok(fd) => fd,
             Err(err) => {
                 warn!(
                     "Couldn't grab a file descriptor for file \"{}\": {err}",
@@ -2889,12 +2914,14 @@ impl FileSystem for PassthroughFs {
                     if newdir_fd < 0 {
                         None
                     } else {
-                        let grabbed = self.grab_unlinked_fd(newdir_fd, newname).ok();
+                        let grabbed = self.grab_unlinked_fd(newdir_fd, newname).ok().flatten();
                         unsafe { libc::close(newdir_fd) };
                         grabbed
                     }
                 }
-                Ok(InodeHandle::Fd(newdir_fd)) => self.grab_unlinked_fd(newdir_fd, newname).ok(),
+                Ok(InodeHandle::Fd(newdir_fd)) => {
+                    self.grab_unlinked_fd(newdir_fd, newname).ok().flatten()
+                }
                 Err(_) => None,
             }
         } else {
@@ -5250,6 +5277,124 @@ mod tests {
             &CString::new("work").unwrap(),
         )
         .unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_file_stays_usable_after_its_name_is_removed_or_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("krun-kept-fd-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let filesystem = PassthroughFs::new(
+            Config {
+                root_dir: root.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            Arc::new(InodeAllocator::new()),
+        )
+        .unwrap();
+        FileSystem::init(&filesystem, FsOptions::ZERO_MESSAGE_OPEN).unwrap();
+        let ctx = Context {
+            uid: 0,
+            gid: 0,
+            pid: 0,
+        };
+        let read = |inode| {
+            let mut out = Sink(Vec::new());
+            FileSystem::read(&filesystem, ctx, inode, 0, &mut out, 16, 0, None, 0).unwrap();
+            out.0
+        };
+        let file = CString::new("file").unwrap();
+        for (case, mode, linked, replaced) in [
+            ("unlinked, another link left", 0o644, true, false),
+            ("replaced by a rename, another link left", 0o644, true, true),
+            ("unlinked while open", 0o644, false, false),
+            ("replaced while open", 0o644, false, true),
+            ("read-only on the host", 0o444, false, false),
+        ] {
+            fs::write(root.join("file"), b"first").unwrap();
+            fs::set_permissions(root.join("file"), fs::Permissions::from_mode(mode)).unwrap();
+            if linked {
+                fs::hard_link(root.join("file"), root.join("link")).unwrap();
+            }
+            let inode = FileSystem::lookup(&filesystem, ctx, fuse::ROOT_ID, &file)
+                .unwrap()
+                .inode;
+            assert_eq!(read(inode), b"first", "{case}");
+            if replaced {
+                fs::write(root.join("new"), b"new").unwrap();
+                let new = CString::new("new").unwrap();
+                FileSystem::rename(
+                    &filesystem,
+                    ctx,
+                    fuse::ROOT_ID,
+                    &new,
+                    fuse::ROOT_ID,
+                    &file,
+                    0,
+                )
+                .unwrap();
+            } else {
+                FileSystem::unlink(&filesystem, ctx, fuse::ROOT_ID, &file).unwrap();
+            }
+            assert_eq!(read(inode), b"first", "{case}");
+            if mode == 0o444 {
+                continue;
+            }
+
+            // What `echo 2nd > file` sends: a truncation, then a write.
+            let empty: bindings::stat64 = unsafe { std::mem::zeroed() };
+            FileSystem::setattr(&filesystem, ctx, inode, empty, None, SetattrValid::SIZE)
+                .unwrap_or_else(|e| panic!("{case}: truncate: {e}"));
+            FileSystem::write(
+                &filesystem,
+                ctx,
+                inode,
+                0,
+                Source(b"2nd".to_vec()),
+                3,
+                0,
+                None,
+                false,
+                false,
+                0,
+            )
+            .unwrap_or_else(|e| panic!("{case}: write: {e}"));
+            assert_eq!(read(inode), b"2nd", "{case}");
+            if linked {
+                assert_eq!(fs::read(root.join("link")).unwrap(), b"2nd", "{case}");
+                fs::remove_file(root.join("link")).unwrap();
+            }
+            if replaced {
+                assert_eq!(fs::read(root.join("file")).unwrap(), b"new", "{case}");
+            }
+        }
+
+        // An open directory answers after its rmdir too.
+        fs::create_dir(root.join("dir")).unwrap();
+        let dir = CString::new("dir").unwrap();
+        let inode = FileSystem::lookup(&filesystem, ctx, fuse::ROOT_ID, &dir)
+            .unwrap()
+            .inode;
+        FileSystem::rmdir(&filesystem, ctx, fuse::ROOT_ID, &dir).unwrap();
+        FileSystem::getattr(&filesystem, ctx, inode, None).unwrap();
+
+        // The host still runs a tool whose other link the guest removed.
+        let tool = root.join("tool");
+        fs::copy(std::env::current_exe().unwrap(), root.join("file")).unwrap();
+        fs::hard_link(root.join("file"), &tool).unwrap();
+        let runs = || {
+            std::process::Command::new(&tool)
+                .arg("--list")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(runs());
+        FileSystem::lookup(&filesystem, ctx, fuse::ROOT_ID, &file).unwrap();
+        FileSystem::unlink(&filesystem, ctx, fuse::ROOT_ID, &file).unwrap();
+        assert!(runs(), "the host can no longer run the remaining link");
         fs::remove_dir_all(root).unwrap();
     }
 
