@@ -143,6 +143,9 @@ struct CachedFd {
     /// requests must reopen it when the requested access is not available.
     readable: bool,
     writable: bool,
+    /// Asked for since eviction last passed it, so a listing that keeps every
+    /// file it looks up does not close one in use.
+    used: bool,
 }
 
 /// Descriptors for files opened without a request, by inode, oldest first.
@@ -169,8 +172,16 @@ impl Default for InodeFds {
 impl InodeFds {
     fn evict_oldest(&mut self) {
         while let Some(old) = self.order.pop_front() {
-            if self.map.remove(&old).is_some() {
-                break;
+            match self.map.get_mut(&old) {
+                Some(cached) if cached.used => {
+                    cached.used = false;
+                    self.order.push_back(old);
+                }
+                Some(_) => {
+                    self.map.remove(&old);
+                    break;
+                }
+                None => {}
             }
         }
     }
@@ -1681,7 +1692,7 @@ impl PassthroughFs {
             .lock()
             .unwrap()
             .map
-            .get(&inode)
+            .get_mut(&inode)
             .filter(|cached| {
                 if write {
                     cached.writable
@@ -1689,9 +1700,12 @@ impl PassthroughFs {
                     cached.readable
                 }
             })
-            .map(|cached| cached.data.clone());
+            .map(|cached| {
+                cached.used = true;
+                cached.data.clone()
+            });
         if let Some(data) = cached {
-            if self.fd_still_names(inode, &data) {
+            if self.fd_still_names(inode, &data, write) {
                 return Ok(data);
             }
             self.inode_fds.lock().unwrap().map.remove(&inode);
@@ -1700,6 +1714,16 @@ impl PassthroughFs {
         // which forget holds while it drops a descriptor from this cache. Two
         // requests racing here may both open; the later insert wins and the
         // other descriptor closes with its last user.
+        self.open_inode_fd(inode, write, false)
+    }
+
+    /// Open `inode` and keep the descriptor (see `keep_inode_fd`).
+    fn open_inode_fd(
+        &self,
+        inode: Inode,
+        write: bool,
+        replace: bool,
+    ) -> io::Result<Arc<HandleData>> {
         let flags = if write { libc::O_RDWR } else { libc::O_RDONLY };
         let file = self.open_inode(inode, flags)?;
         let data = Arc::new(HandleData {
@@ -1707,7 +1731,7 @@ impl PassthroughFs {
             file: RwLock::new(file),
             dirstream: Mutex::new(DirStream::new()),
         });
-        Ok(self.keep_inode_fd(inode, data, true, write, false))
+        Ok(self.keep_inode_fd(inode, data, true, write, replace))
     }
 
     /// Whether a kept descriptor still names the file the inode stands for.
@@ -1715,14 +1739,19 @@ impl PassthroughFs {
     /// another, or the guest may have created a new file under a number a
     /// forgotten one had; a descriptor into the old file must not serve the
     /// new one. One fstat (a few microseconds) against the numbers the inode
-    /// was registered with.
-    fn fd_still_names(&self, inode: Inode, data: &HandleData) -> bool {
+    /// was registered with. A file with no names left keeps its number while a
+    /// descriptor is open, so it still serves reads; a write to it would be lost.
+    fn fd_still_names(&self, inode: Inode, data: &HandleData, write: bool) -> bool {
         let Some(expected) = self.inodes.read().unwrap().get(&inode).cloned() else {
             return false;
         };
         let fd = data.file.read().unwrap().as_raw_fd();
         match fstat(fd, true) {
-            Ok(st) => st.st_ino == expected.ino && st.st_dev == expected.dev && st.st_nlink > 0,
+            Ok(st) => {
+                st.st_ino == expected.ino
+                    && st.st_dev == expected.dev
+                    && (st.st_nlink > 0 || !write)
+            }
             Err(_) => false,
         }
     }
@@ -1782,6 +1811,7 @@ impl PassthroughFs {
                 data: data.clone(),
                 readable,
                 writable,
+                used: false,
             },
         );
         data
@@ -1893,7 +1923,24 @@ impl PassthroughFs {
             }
         };
         let view = self.view(st, over)?;
-        self.register_lookup(view, parent_data.dev, over)
+        let entry = self.register_lookup(view, parent_data.dev, over)?;
+        // The guest opens a file without a request, and its volfs path goes when
+        // the host replaces or deletes it, so keep it open from here. A failure
+        // is left to the first read. Read-only: macOS kills an executable the
+        // host starts while a descriptor may write it.
+        if known.is_none()
+            && st.st_mode & libc::S_IFMT == libc::S_IFREG
+            && self.zero_message_open.load(Ordering::Relaxed)
+            && !self
+                .inode_fds
+                .lock()
+                .unwrap()
+                .map
+                .contains_key(&entry.inode)
+        {
+            let _ = self.open_inode_fd(entry.inode, false, false);
+        }
+        Ok(entry)
     }
 
     fn do_release(&self, inode: Inode, handle: Handle) -> io::Result<()> {
@@ -1914,7 +1961,15 @@ impl PassthroughFs {
     fn do_getattr(&self, inode: Inode) -> io::Result<(bindings::stat64, Duration)> {
         let data = self.inode_data(inode);
         let ihandle = self.inode_to_handle(inode, true)?;
-        let st = self.gstat(&ihandle, data.as_deref())?;
+        let st = match self.gstat(&ihandle, data.as_deref()) {
+            // The host removed the last name; a kept descriptor still has the file.
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                let kept = self.inode_fd(inode, false)?;
+                let file = kept.file.read().unwrap();
+                self.gstat(&InodeHandle::Fd(file.as_raw_fd()), data.as_deref())?
+            }
+            st => st?,
+        };
 
         Ok((st, self.cfg.attr_timeout))
     }
@@ -2442,8 +2497,15 @@ impl FileSystem for PassthroughFs {
             let name = CString::new(dir_entry.name)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             let entry = self.lookup(ctx, inode, &name)?;
+            let found = entry.inode;
 
-            add_entry(dir_entry, entry)
+            let size = add_entry(dir_entry, entry)?;
+            if size == 0 {
+                // The reply is full: the kernel never sees this lookup, so it
+                // would never forget it.
+                self.forget(ctx, found, 1);
+            }
+            Ok(size)
         })
     }
 
@@ -2478,11 +2540,14 @@ impl FileSystem for PassthroughFs {
             // file it created. The guest is done with the file, so the kept
             // descriptor closes now rather than when the cache evicts it: the
             // host sees the close when the guest's happens, which keeps the
-            // host's own change notifications for the file together. A later
-            // request for the inode opens afresh.
+            // host's own change notifications for the file together. A read-only
+            // one takes its place, as after a lookup, which the guest may skip
+            // when it opens the file again.
             Err(_) if self.zero_message_open.load(Ordering::Relaxed) => {
-                let dropped = self.inode_fds.lock().unwrap().map.remove(&inode);
-                drop(dropped);
+                if self.open_inode_fd(inode, false, true).is_err() {
+                    let dropped = self.inode_fds.lock().unwrap().map.remove(&inode);
+                    drop(dropped);
+                }
                 Ok(())
             }
             other => other,
@@ -4388,10 +4453,109 @@ mod tests {
         let returned = budget.reserve().expect("forget releases the retained slot");
         assert!(budget.reserve().is_none());
         drop(returned);
-        FileSystem::release(&second, ctx, second_a, 0, 0, false, false, None).unwrap();
+        FileSystem::forget(&second, ctx, second_a, 1);
         let slots = (budget.reserve().unwrap(), budget.reserve().unwrap());
         assert!(budget.reserve().is_none());
         drop(slots);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_file_stays_readable_after_the_host_replaces_or_deletes_it() {
+        let root = std::env::temp_dir().join(format!("krun-host-replace-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let share = PassthroughFs::new(
+            Config {
+                root_dir: root.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            Arc::new(InodeAllocator::new()),
+        )
+        .unwrap();
+        FileSystem::init(&share, FsOptions::ZERO_MESSAGE_OPEN).unwrap();
+        share.inode_fds.lock().unwrap().budget = Arc::new(DescriptorBudget::new(2));
+        let ctx = Context {
+            uid: 0,
+            gid: 0,
+            pid: 0,
+        };
+        let c_name = |name: &str| CString::new(name).unwrap();
+        let lookup = |name| {
+            FileSystem::lookup(&share, ctx, fuse::ROOT_ID, &c_name(name))
+                .unwrap()
+                .inode
+        };
+        let read = |inode| {
+            let mut out = Sink(Vec::new());
+            FileSystem::read(&share, ctx, inode, 0, &mut out, 16, 0, None, 0).unwrap();
+            out.0
+        };
+
+        for (name, made_by_guest, replaced) in [
+            ("looked-up-then-replaced", false, true),
+            ("looked-up-then-deleted", false, false),
+            ("made-by-the-guest-then-replaced", true, true),
+        ] {
+            let file = root.join(name);
+            let inode = if made_by_guest {
+                let (entry, ..) = FileSystem::create(
+                    &share,
+                    ctx,
+                    fuse::ROOT_ID,
+                    &c_name(name),
+                    0o644,
+                    false,
+                    libc::O_WRONLY as u32,
+                    0,
+                    Extensions::default(),
+                )
+                .unwrap();
+                fs::write(&file, b"old").unwrap();
+                FileSystem::release(&share, ctx, entry.inode, 0, 0, false, false, None).unwrap();
+                entry.inode
+            } else {
+                fs::write(&file, b"old").unwrap();
+                lookup(name)
+            };
+            if replaced {
+                fs::write(root.join("new"), b"replaced").unwrap();
+                fs::rename(root.join("new"), &file).unwrap();
+            } else {
+                fs::remove_file(&file).unwrap();
+            }
+            let (st, _) = FileSystem::getattr(&share, ctx, inode, None).expect(name);
+            assert_eq!(st.st_size, 3, "{name}");
+            assert_eq!(read(inode), b"old", "{name}");
+            if replaced {
+                assert_eq!(read(lookup(name)), b"replaced", "{name}");
+            }
+        }
+
+        // There is room for two descriptors: a lookup closes one that was only
+        // looked up, never the one the guest is writing.
+        for name in ["log", "a", "b", "c"] {
+            fs::write(root.join(name), name).unwrap();
+        }
+        let log = lookup("log");
+        let writer = share.inode_fd(log, true).unwrap();
+        let [a, _, c] = ["a", "b", "c"].map(|name| {
+            assert!(Arc::ptr_eq(&writer, &share.inode_fd(log, true).unwrap()));
+            lookup(name)
+        });
+        fs::remove_file(root.join("log")).unwrap();
+        assert!(Arc::ptr_eq(&writer, &share.inode_fd(log, false).unwrap()));
+        assert!(
+            share.inode_fd(log, true).is_err(),
+            "the write would be lost"
+        );
+        fs::remove_file(root.join("c")).unwrap();
+        assert_eq!(read(c), b"c", "the latest lookup is kept");
+        assert_eq!(read(a), b"a", "a closed one opens again");
+
+        // Opening a FIFO would block the server.
+        let fifo = CString::new(root.join("fifo").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+        lookup("fifo");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -4616,8 +4780,8 @@ mod tests {
         );
         FileSystem::release(&filesystem, context, entry.inode, 0, 0, false, false, None).unwrap();
         assert!(
-            filesystem.inode_fds.lock().unwrap().map.is_empty(),
-            "a release naming handle 0 closes the kept descriptor"
+            !filesystem.inode_fds.lock().unwrap().map[&entry.inode].writable,
+            "a release naming handle 0 closes the writable descriptor"
         );
         let mut again = Sink(Vec::new());
         let n = FileSystem::read(
@@ -4632,7 +4796,7 @@ mod tests {
             0,
         )
         .unwrap();
-        assert_eq!(&again.0[..n], b"H", "and the next request opens afresh");
+        assert_eq!(&again.0[..n], b"H", "and a later read still works");
         assert_eq!(
             FileSystem::flush(&filesystem, context, entry.inode, 0, 0)
                 .unwrap_err()
@@ -4943,6 +5107,24 @@ mod tests {
             found,
             vec![(b"ab".to_vec(), ino("ab")), (b"abc".to_vec(), ino("abc"))]
         );
+
+        // An entry that does not fit in the reply is not left looked up.
+        let mut unsent = 0;
+        FileSystem::readdirplus(
+            &filesystem,
+            context,
+            fuse::ROOT_ID,
+            handle.unwrap(),
+            4096,
+            0,
+            |_, entry| {
+                unsent = entry.inode;
+                Ok(0)
+            },
+        )
+        .unwrap();
+        FileSystem::forget(&filesystem, context, unsent, 1);
+        assert!(filesystem.inode_data(unsent).is_none());
 
         fs::remove_dir_all(root).unwrap();
     }
