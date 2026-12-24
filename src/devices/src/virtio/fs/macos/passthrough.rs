@@ -2442,8 +2442,15 @@ impl FileSystem for PassthroughFs {
             let name = CString::new(dir_entry.name)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             let entry = self.lookup(ctx, inode, &name)?;
+            let found = entry.inode;
 
-            add_entry(dir_entry, entry)
+            let size = add_entry(dir_entry, entry)?;
+            if size == 0 {
+                // The reply is full: the kernel never sees this lookup, so it
+                // would never forget it.
+                self.forget(ctx, found, 1);
+            }
+            Ok(size)
         })
     }
 
@@ -4943,6 +4950,24 @@ mod tests {
             found,
             vec![(b"ab".to_vec(), ino("ab")), (b"abc".to_vec(), ino("abc"))]
         );
+
+        // An entry that does not fit in the reply is not left looked up.
+        let mut unsent = 0;
+        FileSystem::readdirplus(
+            &filesystem,
+            context,
+            fuse::ROOT_ID,
+            handle.unwrap(),
+            4096,
+            0,
+            |_, entry| {
+                unsent = entry.inode;
+                Ok(0)
+            },
+        )
+        .unwrap();
+        FileSystem::forget(&filesystem, context, unsent, 1);
+        assert!(filesystem.inode_data(unsent).is_none());
 
         fs::remove_dir_all(root).unwrap();
     }
