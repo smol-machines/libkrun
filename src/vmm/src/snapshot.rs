@@ -4024,6 +4024,10 @@ pub fn open_cow_memory_from_paths(descs: &[MemfdRegionDesc]) -> io::Result<Guest
                     d.offset as libc::off_t,
                 )
             };
+            // The view is private copy-on-write memory once the guest writes it.
+            if ptr != libc::MAP_FAILED {
+                hvf::map_private_ram(d.gpa, ptr as u64, d.len, Some((file.as_raw_fd(), d.offset)))?;
+            }
             (ptr, flags)
         } else {
             let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;

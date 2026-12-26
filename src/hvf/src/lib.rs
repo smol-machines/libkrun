@@ -1046,16 +1046,27 @@ pub enum ReclaimBacking {
     Unowned,
 }
 
-/// Largest anonymous guest-RAM mapping. macOS gives each mapping its own kernel
-/// object (one per 128 MiB of a larger one), and the pages of a replaced part
-/// stay allocated, billed to no process, until the object's last part is gone.
+/// Largest private guest-RAM mapping. macOS keeps what a private mapping wrote in
+/// a kernel object of its own (one per 128 MiB of a larger anonymous one, a single
+/// one for a file view), and the pages of a replaced part stay allocated, billed
+/// to no process, until the object's last part is gone.
 /// The guest reports free memory in blocks of this size.
 const RAM_PIECE: u64 = 2 << 20;
 
-/// Map fresh anonymous memory over the guest RAM at `gpa`, `[host, host + len)`,
-/// with guest RAM's protection, dropping whatever backed it. Each
+/// Map private memory over the guest RAM at `gpa`, `[host, host + len)`, with
+/// guest RAM's protection, dropping whatever backed it: a copy-on-write view of
+/// `file` from the given offset, or fresh anonymous memory. Each
 /// [`RAM_PIECE`]-aligned guest block gets a mapping of its own.
-pub fn map_anonymous_ram(gpa: u64, host: u64, len: u64) -> std::io::Result<()> {
+pub fn map_private_ram(
+    gpa: u64,
+    host: u64,
+    len: u64,
+    file: Option<(i32, u64)>,
+) -> std::io::Result<()> {
+    let (flags, fd, offset) = match file {
+        Some((fd, offset)) => (0, fd, offset),
+        None => (libc::MAP_ANON, -1, 0),
+    };
     let mut done = 0;
     while done < len {
         let piece = (RAM_PIECE - (gpa + done) % RAM_PIECE).min(len - done);
@@ -1067,9 +1078,9 @@ pub fn map_anonymous_ram(gpa: u64, host: u64, len: u64) -> std::io::Result<()> {
                 (host + done) as *mut libc::c_void,
                 piece as usize,
                 libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED,
-                -1,
-                0,
+                libc::MAP_PRIVATE | libc::MAP_FIXED | flags,
+                fd,
+                (offset + done) as libc::off_t,
             )
         };
         if mapped == libc::MAP_FAILED {
@@ -1115,7 +1126,7 @@ pub fn balloon_reclaim_range(gpa: u64, host_addr: u64, len: u64, backing: Reclai
         || unsafe { hv_vm_unmap(start, alen as usize) },
         || {
             let (fd, offset) = match backing {
-                ReclaimBacking::Unowned => return map_anonymous_ram(start, host, alen),
+                ReclaimBacking::Unowned => return map_private_ram(start, host, alen, None),
                 ReclaimBacking::OwnedFile(fd, offset) => (fd, offset),
             };
             #[cfg(target_os = "macos")]
@@ -1720,7 +1731,7 @@ mod balloon_reclaim_tests {
         bytes.fill(0xCD); // private copies, as a guest's writes make
         let resident_before = resident_pages(view, len);
 
-        map_anonymous_ram(0, view as u64, len as u64).unwrap();
+        map_private_ram(0, view as u64, len as u64, None).unwrap();
         // Before anything reads the range: reading faults zero pages back in.
         let resident_after = resident_pages(view, len);
 
