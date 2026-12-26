@@ -24,6 +24,14 @@ fn host_page_size() -> usize {
 /// Same-host live generation format, distinct from a portable checkpoint.
 pub const MANIFEST_MAGIC: [u8; 8] = *b"SMOLLAY1";
 
+/// File beside a generation's manifest listing where its backings hold data.
+pub const RUNS_FILE: &str = "runs.bin";
+const RUNS_MAGIC: [u8; 8] = *b"SMOLRUN1";
+/// Largest runs file written or read. Past it, each clone scans for itself.
+const MAX_RUNS_BYTES: usize = 64 * 1024 * 1024;
+/// Entry of a backing the owner cannot vouch for: the clone scans it.
+const RUNS_UNKNOWN: u64 = u64::MAX;
+
 /// A complete logical region, independent of the number of file extents.
 #[derive(Clone, Debug)]
 pub struct RegionDescription {
@@ -151,6 +159,137 @@ impl Generation {
             }
         }
         Ok(output)
+    }
+
+    /// Every backing once, in the order the manifest first names it.
+    fn distinct_files(&self) -> Vec<&Arc<File>> {
+        let mut seen = std::collections::HashSet::new();
+        self.regions
+            .iter()
+            .flat_map(|region| &region.extents)
+            .map(|extent| &extent.file)
+            .filter(|file| seen.insert(Arc::as_ptr(file)))
+            .collect()
+    }
+
+    /// The data runs of this generation's sealed backings, for the clones that
+    /// import `manifest`. Finding them takes the backing's inode lock for the
+    /// whole walk, so clones started together that each scan the same backing
+    /// queue behind one another. This process has scanned them already.
+    pub fn encode_runs(&self, manifest: &[u8]) -> io::Result<Vec<u8>> {
+        use std::os::unix::fs::MetadataExt;
+        let files = self.distinct_files();
+        let mut output = Vec::new();
+        output.extend_from_slice(&RUNS_MAGIC);
+        output.extend_from_slice(manifest_token(manifest)?);
+        output.extend_from_slice(&(files.len() as u64).to_le_bytes());
+        for file in files {
+            let metadata = file.metadata()?;
+            let runs = if is_write_sealed(file) {
+                backing_runs(file)?
+            } else {
+                None
+            };
+            output.extend_from_slice(&metadata.ino().to_le_bytes());
+            output.extend_from_slice(&metadata.len().to_le_bytes());
+            let count = runs.as_ref().map_or(RUNS_UNKNOWN, |runs| runs.len() as u64);
+            output.extend_from_slice(&count.to_le_bytes());
+            let runs = runs.as_deref().map_or(&[][..], Vec::as_slice);
+            if output.len() + runs.len() * 16 > MAX_RUNS_BYTES {
+                return Err(invalid("layered RAM backings are too fragmented to list"));
+            }
+            for (data, hole) in runs {
+                output.extend_from_slice(&data.to_le_bytes());
+                output.extend_from_slice(&hole.to_le_bytes());
+            }
+        }
+        Ok(output)
+    }
+
+    /// Take the owner's data runs for this generation, imported from
+    /// `manifest`, instead of scanning its backings. A run that is missing
+    /// here would read as zeros in the guest, so nothing is taken unless the
+    /// list carries this manifest's token and names these very files, still
+    /// sealed against writes. On an error every backing is scanned as usual.
+    pub fn adopt_runs(&self, manifest: &[u8], mut input: &[u8]) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        fn take<'a>(input: &mut &'a [u8], len: usize) -> io::Result<&'a [u8]> {
+            let (bytes, rest) = input
+                .split_at_checked(len)
+                .ok_or_else(|| invalid("truncated layered RAM runs"))?;
+            *input = rest;
+            Ok(bytes)
+        }
+        fn number(input: &mut &[u8]) -> io::Result<u64> {
+            Ok(u64::from_le_bytes(take(input, 8)?.try_into().unwrap()))
+        }
+        if take(&mut input, 8)? != RUNS_MAGIC || take(&mut input, 32)? != manifest_token(manifest)?
+        {
+            return Err(invalid("layered RAM runs belong to another generation"));
+        }
+        let files = self.distinct_files();
+        if number(&mut input)? != files.len() as u64 {
+            return Err(invalid("layered RAM runs do not list every backing"));
+        }
+        let mut adopted = Vec::new();
+        for file in files {
+            let metadata = file.metadata()?;
+            if number(&mut input)? != metadata.ino() || number(&mut input)? != metadata.len() {
+                return Err(invalid("layered RAM runs name another backing"));
+            }
+            let count = number(&mut input)?;
+            if count == RUNS_UNKNOWN {
+                continue;
+            }
+            if count > (input.len() / 16) as u64 || !is_write_sealed(file) {
+                return Err(invalid("invalid layered RAM runs"));
+            }
+            let mut runs = Vec::with_capacity(count as usize);
+            let mut previous = 0;
+            for _ in 0..count {
+                let (data, hole) = (number(&mut input)?, number(&mut input)?);
+                if data < previous || hole <= data || hole > metadata.len() {
+                    return Err(invalid("invalid layered RAM runs"));
+                }
+                previous = hole;
+                runs.push((data, hole));
+            }
+            adopted.push((file, runs));
+        }
+        if !input.is_empty() {
+            return Err(invalid("trailing layered RAM runs"));
+        }
+        for (file, runs) in adopted {
+            cache_runs(file, None, &Some(Arc::new(runs)));
+        }
+        Ok(())
+    }
+
+    /// [`Self::encode_runs`] into `dir`. Written before the manifest, whose
+    /// arrival publishes the generation. It is as short-lived as this process,
+    /// which owns the backings, so it is not flushed to disk.
+    pub fn write_runs(&self, manifest: &[u8], dir: &std::path::Path) -> io::Result<()> {
+        use std::io::Write;
+        let runs = self.encode_runs(manifest)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join(RUNS_FILE))?
+            .write_all(&runs)
+    }
+
+    /// [`Self::adopt_runs`] from `dir`. An owner that wrote none is not an error.
+    pub fn read_runs(&self, manifest: &[u8], dir: &std::path::Path) -> io::Result<()> {
+        use std::io::Read;
+        let file = match File::open(dir.join(RUNS_FILE)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let mut runs = Vec::new();
+        file.take(MAX_RUNS_BYTES as u64 + 1)
+            .read_to_end(&mut runs)?;
+        self.adopt_runs(manifest, &runs)
     }
 
     pub fn decode_manifest(input: &[u8]) -> io::Result<Self> {
@@ -1071,6 +1210,26 @@ fn settled_disk_stamp(file: &File) -> io::Result<Option<DiskStamp>> {
         ctime: (metadata.ctime(), metadata.ctime_nsec()),
     }))
 }
+
+/// Whether the kernel refuses every write to `file` from now on.
+fn is_write_sealed(file: &File) -> bool {
+    // SAFETY: fcntl on a descriptor this function borrows.
+    let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
+    seals >= 0 && seals & libc::F_SEAL_WRITE != 0
+}
+
+/// The random token ending a manifest whose files are handed over by socket:
+/// no two generations share one.
+fn manifest_token(manifest: &[u8]) -> io::Result<&[u8]> {
+    if manifest.get(12..16) != Some(&1_u32.to_le_bytes()[..]) {
+        return Err(invalid("layered RAM manifest carries no token"));
+    }
+    manifest
+        .last_chunk::<32>()
+        .map(|token| &token[..])
+        .ok_or_else(|| invalid("truncated layered RAM manifest"))
+}
+
 static BACKING_RUNS: std::sync::LazyLock<std::sync::Mutex<RunsByBacking>> =
     std::sync::LazyLock::new(Default::default);
 
@@ -1128,10 +1287,17 @@ fn backing_runs(file: &Arc<File>) -> io::Result<FileRuns> {
     if stamp.is_some() && settled_disk_stamp(file)? != stamp {
         return Ok(runs);
     }
+    cache_runs(file, stamp, &runs);
+    Ok(runs)
+}
+
+fn cache_runs(file: &Arc<File>, stamp: Option<DiskStamp>, runs: &FileRuns) {
     let mut cache = BACKING_RUNS.lock().unwrap_or_else(|e| e.into_inner());
     cache.retain(|_, (weak, _, _)| weak.strong_count() > 0);
-    cache.insert(key, (Arc::downgrade(file), stamp, runs.clone()));
-    Ok(runs)
+    cache.insert(
+        Arc::as_ptr(file) as usize,
+        (Arc::downgrade(file), stamp, runs.clone()),
+    );
 }
 
 /// Every data run of `file`, in absolute offsets.
@@ -4178,6 +4344,115 @@ fn a_backings_data_runs_are_scanned_once_and_never_handed_to_another_backing() {
     assert_eq!(
         data_runs(&second, 0, 8 * page, page).unwrap(),
         vec![(6 * page, 7 * page)]
+    );
+}
+
+/// A clone takes its source's data runs instead of scanning, restores the same
+/// memory, and scans for itself whenever the list is not about its own files.
+#[test]
+fn a_clone_restores_from_its_sources_runs_without_scanning() {
+    let page = host_page_size();
+    let sealed = |pages: &[usize]| {
+        let file = crate::builder::create_guest_ram_memfd(16 * page).unwrap();
+        for index in pages {
+            file.write_all_at(&vec![*index as u8 + 1; page], (index * page) as u64)
+                .unwrap();
+        }
+        let seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK;
+        assert!(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } >= 0);
+        file
+    };
+    let descs = [crate::snapshot::MemoryRegionDesc {
+        gpa: 0,
+        len: (16 * page) as u64,
+    }];
+    let scans = || BACKING_SCANS.with(|scans| scans.get());
+    let dir = tempfile::tempdir().unwrap();
+    let publish = |file: &File, name: &str| {
+        let generation = Generation::from_immutable_file(&descs, file).unwrap();
+        let (manifest, service) = generation.publish_manifest(&dir.path().join(name)).unwrap();
+        (generation, manifest, service)
+    };
+    let pages = [1, 2, 7, 15];
+    let (source, manifest, _service) = publish(&sealed(&pages), "a");
+    source.write_runs(&manifest, dir.path()).unwrap();
+    let bytes = std::fs::read(dir.path().join(RUNS_FILE)).unwrap();
+
+    let check = |clone: &Generation| {
+        let before = scans();
+        let memory = clone.restore().unwrap();
+        for index in 0..16 {
+            let expected = if pages.contains(&index) {
+                index as u8 + 1
+            } else {
+                0
+            };
+            let mut actual = vec![0xff; page];
+            memory
+                .read_slice(&mut actual, GuestAddress((index * page) as u64))
+                .unwrap();
+            assert!(actual.iter().all(|byte| *byte == expected), "page {index}");
+        }
+        scans() - before
+    };
+    let clone = Generation::decode_manifest(&manifest).unwrap();
+    clone.read_runs(&manifest, dir.path()).unwrap();
+    assert_eq!(check(&clone), 0, "the source's runs were used");
+
+    // An owner that wrote no list.
+    let clone = Generation::decode_manifest(&manifest).unwrap();
+    let empty = tempfile::tempdir().unwrap();
+    clone.read_runs(&manifest, empty.path()).unwrap();
+    assert_eq!(check(&clone), 1);
+
+    // Damaged lists, and the list of another generation, are refused whole.
+    let header = 8 + 32 + 8;
+    let refused = |bytes: &[u8]| {
+        let clone = Generation::decode_manifest(&manifest).unwrap();
+        clone.adopt_runs(&manifest, bytes).unwrap_err();
+        assert_eq!(check(&clone), 1, "a refused list leaves the clone scanning");
+    };
+    for len in [0, 8, header, bytes.len() - 1] {
+        refused(&bytes[..len]);
+    }
+    refused(&[&bytes[..], &[0]].concat());
+    // The token, the inode, the size, the run count, and a run past the end.
+    for at in [8, header, header + 8, header + 16, bytes.len() - 6] {
+        let mut damaged = bytes.clone();
+        damaged[at] ^= 0x40;
+        refused(&damaged);
+    }
+    let (other, other_manifest, _other_service) = publish(&sealed(&[3]), "b");
+    refused(&other.encode_runs(&other_manifest).unwrap());
+}
+
+/// RAM still arriving may gain data after the source looked, so its runs are
+/// never listed and each clone scans it.
+#[test]
+fn an_unsealed_backings_runs_are_not_listed() {
+    let page = host_page_size();
+    let file = crate::builder::create_guest_ram_memfd(4 * page).unwrap();
+    file.write_all_at(&[1], 0).unwrap();
+    let descs = [crate::snapshot::MemoryRegionDesc {
+        gpa: 0,
+        len: (4 * page) as u64,
+    }];
+    let source = Generation::from_immutable_file(&descs, &file).unwrap();
+    let manifest = {
+        let mut bytes = source.encode_manifest().unwrap();
+        bytes[12..16].copy_from_slice(&1_u32.to_le_bytes());
+        bytes.extend_from_slice(&[7; 32]);
+        bytes
+    };
+    let runs = source.encode_runs(&manifest).unwrap();
+    source.adopt_runs(&manifest, &runs).unwrap();
+    file.write_all_at(&[9], (2 * page) as u64).unwrap();
+    let memory = source.restore().unwrap();
+    assert_eq!(
+        memory
+            .read_obj::<u8>(GuestAddress((2 * page) as u64))
+            .unwrap(),
+        9
     );
 }
 

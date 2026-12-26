@@ -1684,6 +1684,10 @@ fn publish_layered_manifest(
 ) -> std::io::Result<()> {
     let (bytes, service) = generation.publish_manifest(&dir.join("f"))?;
     let manifest = dir.join("manifest.bin");
+    // Only saves the clones a scan each, so a branch goes on without it.
+    if let Err(error) = generation.write_runs(&bytes, dir) {
+        log::warn!("clones will scan the source's RAM themselves: {error}");
+    }
     atomic_write_file(&manifest, &bytes)?;
     if let Err(error) = vmm.lock().unwrap().retain_layered_export(service) {
         let _ = std::fs::remove_file(manifest);
@@ -1808,6 +1812,9 @@ fn build_restore_ctx_with_memory_mode(
     if magic_bytes == vmm::layered_restore::MANIFEST_MAGIC {
         let generation = vmm::layered_restore::Generation::decode_manifest(&manifest)
             .map_err(|error| format!("layered RAM manifest: {error}"))?;
+        if let Err(error) = generation.read_runs(&manifest, dir) {
+            log::warn!("scanning the source's RAM: {error}");
+        }
         let guest_memory = generation
             .restore()
             .map_err(|error| format!("map layered RAM: {error}"))?;
