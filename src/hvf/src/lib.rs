@@ -1053,6 +1053,18 @@ pub enum ReclaimBacking {
 /// The guest reports free memory in blocks of this size.
 const RAM_PIECE: u64 = 2 << 20;
 
+/// Let macOS drop the pages at `[host, host + len)` when it needs memory. Those of
+/// a part smaller than its [`RAM_PIECE`] outlive their mapping, and macOS would
+/// compress and swap them like live data. One page per call: for a longer range
+/// macOS looks for modified pages in this process's page table only, which a page
+/// written by the guest need not be in.
+fn discard_pages(host: u64, len: u64) {
+    for page in (host..host + len).step_by(host_page_size() as usize) {
+        // Safety: the caller is about to replace this mapping of its own.
+        unsafe { libc::madvise(page as *mut _, host_page_size() as usize, libc::MADV_FREE) };
+    }
+}
+
 /// Map private memory over the guest RAM at `gpa`, `[host, host + len)`, with
 /// guest RAM's protection, dropping whatever backed it: a copy-on-write view of
 /// `file` from the given offset, or fresh anonymous memory. Each
@@ -1070,6 +1082,9 @@ pub fn map_private_ram(
     let mut done = 0;
     while done < len {
         let piece = (RAM_PIECE - (gpa + done) % RAM_PIECE).min(len - done);
+        if piece < RAM_PIECE {
+            discard_pages(host + done, piece);
+        }
         // Safety: the range lies inside one live guest-RAM mapping this VMM owns,
         // MAP_FIXED replaces it in place with the protection guest RAM is mapped
         // with, and it is not mapped into the guest for the duration.
