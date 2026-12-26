@@ -32,6 +32,9 @@ jobs:
       - name: Test reclaimed and reused RAM in macOS checkpoints
         run: cargo test --locked -p krun-vmm snapshot::tests::restored_macos_ram_keeps_reclaim_reuse_and_capture_on_one_backing -- --exact
 
+      - name: Test that macOS can take back freed guest RAM
+        run: cargo test --locked -p krun-vmm builder::tests::every_2mib_block_of_guest_ram_is_its_own_mapping -- --exact
+
   unit-tests-linux-x86_64:
     name: Unit tests (Linux x86_64)
     runs-on: ubuntu-26.04

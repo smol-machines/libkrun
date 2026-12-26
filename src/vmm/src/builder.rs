@@ -3174,6 +3174,14 @@ pub fn create_guest_memory(
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let memory = GuestMemoryMmap::from_ranges(&arch_mem_regions)
             .map_err(|e| StartMicrovmError::GuestMemoryMmap(format!("{e:?}")))?;
+        #[cfg(target_os = "macos")]
+        for &(addr, size) in &arch_mem_regions[..ram_region_count] {
+            let host = memory
+                .get_host_address(addr)
+                .map_err(|e| StartMicrovmError::GuestMemoryMmap(format!("{e:?}")))?;
+            hvf::map_anonymous_ram(addr.raw_value(), host as u64, size as u64)
+                .map_err(|e| StartMicrovmError::GuestMemoryMmap(e.to_string()))?;
+        }
         memory
     };
 
@@ -4631,6 +4639,75 @@ pub mod tests {
         });
 
         create_guest_memory(mem_size_mib, &vm_resources, &Payload::Empty, None)
+    }
+
+    /// A mapping that spans two 2 MiB guest blocks keeps the pages of the one
+    /// the guest freed until the other is freed too, so the host never gets
+    /// them back.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn every_2mib_block_of_guest_ram_is_its_own_mapping() {
+        unsafe extern "C" {
+            static mach_task_self_: u32;
+            fn mach_vm_region(
+                task: u32,
+                address: *mut u64,
+                size: *mut u64,
+                flavor: i32,
+                info: *mut i32,
+                count: *mut u32,
+                object_name: *mut u32,
+            ) -> i32;
+        }
+        const VM_REGION_BASIC_INFO_64: i32 = 9;
+        const BLOCK: u64 = 2 << 20;
+        const PAGE: u64 = 16 << 10;
+
+        // Below 1 GiB macOS picks a host address that is not 2 MiB aligned.
+        let (memory, info, ..) = default_guest_memory(64).unwrap();
+        let ram = GuestAddress(info.ram_start_addr);
+        let len = info.ram_last_addr - info.ram_start_addr;
+        let host = memory.get_host_address(ram).unwrap() as u64;
+        let assert_split = |when: &str| {
+            let mut offset = 0;
+            while offset < len {
+                let (mut address, mut size) = (host + offset, 0);
+                let (mut basic, mut count, mut object) = ([0; 9], 9, 0);
+                // SAFETY: every out pointer is valid and `basic` holds `count` words.
+                let result = unsafe {
+                    mach_vm_region(
+                        mach_task_self_,
+                        &mut address,
+                        &mut size,
+                        VM_REGION_BASIC_INFO_64,
+                        basic.as_mut_ptr(),
+                        &mut count,
+                        &mut object,
+                    )
+                };
+                assert_eq!((result, address), (0, host + offset), "{when}");
+                let gpa = ram.raw_value() + offset;
+                assert!(
+                    gpa % BLOCK + size <= BLOCK,
+                    "{when}: one mapping holds {size:#x} bytes at {gpa:#x}"
+                );
+                offset += size;
+            }
+        };
+        assert_split("created");
+
+        // A free range that starts and ends inside a block, as balloon reclaim
+        // releases it.
+        memory.write_slice(&vec![0xA5; len as usize], ram).unwrap();
+        let (freed, freed_len) = (3 * BLOCK - PAGE, 4 * BLOCK + 2 * PAGE);
+        hvf::map_anonymous_ram(ram.raw_value() + freed, host + freed, freed_len).unwrap();
+        assert_split("replaced");
+        let mut bytes = vec![0; len as usize];
+        memory.read_slice(&mut bytes, ram).unwrap();
+        for (offset, byte) in bytes.into_iter().enumerate() {
+            let in_freed = (freed..freed + freed_len).contains(&(offset as u64));
+            assert_eq!(byte, if in_freed { 0 } else { 0xA5 }, "offset {offset:#x}");
+        }
     }
 
     #[test]
