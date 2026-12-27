@@ -3179,7 +3179,7 @@ pub fn create_guest_memory(
             let host = memory
                 .get_host_address(addr)
                 .map_err(|e| StartMicrovmError::GuestMemoryMmap(format!("{e:?}")))?;
-            hvf::map_anonymous_ram(addr.raw_value(), host as u64, size as u64)
+            hvf::map_private_ram(addr.raw_value(), host as u64, size as u64, None)
                 .map_err(|e| StartMicrovmError::GuestMemoryMmap(e.to_string()))?;
         }
         memory
@@ -4668,7 +4668,7 @@ pub mod tests {
         let ram = GuestAddress(info.ram_start_addr);
         let len = info.ram_last_addr - info.ram_start_addr;
         let host = memory.get_host_address(ram).unwrap() as u64;
-        let assert_split = |when: &str| {
+        let assert_split = |host: u64, when: &str| {
             let mut offset = 0;
             while offset < len {
                 let (mut address, mut size) = (host + offset, 0);
@@ -4694,19 +4694,35 @@ pub mod tests {
                 offset += size;
             }
         };
-        assert_split("created");
+        assert_split(host, "created");
 
         // A free range that starts and ends inside a block, as balloon reclaim
         // releases it.
         memory.write_slice(&vec![0xA5; len as usize], ram).unwrap();
         let (freed, freed_len) = (3 * BLOCK - PAGE, 4 * BLOCK + 2 * PAGE);
-        hvf::map_anonymous_ram(ram.raw_value() + freed, host + freed, freed_len).unwrap();
-        assert_split("replaced");
+        hvf::map_private_ram(ram.raw_value() + freed, host + freed, freed_len, None).unwrap();
+        assert_split(host, "replaced");
         let mut bytes = vec![0; len as usize];
         memory.read_slice(&mut bytes, ram).unwrap();
         for (offset, byte) in bytes.into_iter().enumerate() {
             let in_freed = (freed..freed + freed_len).contains(&(offset as u64));
             assert_eq!(byte, if in_freed { 0 } else { 0xA5 }, "offset {offset:#x}");
+        }
+
+        // A branch's private view of its source's RAM file.
+        let file = create_guest_ram_memfd(len as usize).unwrap();
+        let range = (ram, len as usize, Some(FileOffset::new(file, 0)));
+        let source = GuestMemoryMmap::from_ranges_with_files([range]).unwrap();
+        for offset in (0..len).step_by(BLOCK as usize) {
+            source.write_obj(offset, ram.unchecked_add(offset)).unwrap();
+        }
+        let descs = crate::snapshot::memfd_region_descs(&source);
+        let branch = crate::snapshot::open_cow_memory_from_paths(&descs).unwrap();
+        std::fs::remove_file(&descs[0].path).unwrap();
+        assert_split(branch.get_host_address(ram).unwrap() as u64, "branched");
+        for offset in (0..len).step_by(BLOCK as usize) {
+            let seen: u64 = branch.read_obj(ram.unchecked_add(offset)).unwrap();
+            assert_eq!(seen, offset);
         }
     }
 

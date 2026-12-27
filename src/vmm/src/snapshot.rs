@@ -4024,6 +4024,10 @@ pub fn open_cow_memory_from_paths(descs: &[MemfdRegionDesc]) -> io::Result<Guest
                     d.offset as libc::off_t,
                 )
             };
+            // The view is private copy-on-write memory once the guest writes it.
+            if ptr != libc::MAP_FAILED {
+                hvf::map_private_ram(d.gpa, ptr as u64, d.len, Some((file.as_raw_fd(), d.offset)))?;
+            }
             (ptr, flags)
         } else {
             let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
@@ -4760,6 +4764,68 @@ mod tests {
         );
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
         fs::remove_dir(directory).unwrap();
+    }
+
+    /// Pages freed out of a 2 MiB block that is still in use stay in its kernel
+    /// object, where macOS compresses and swaps them unless they are clean.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pages_freed_inside_a_live_2mib_block_are_left_clean_for_macos_to_drop() {
+        const PAGES: usize = 128;
+        const VM_PAGE_QUERY_PAGE_DIRTY: i32 = 0x8;
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let ram = GuestAddress(0);
+        let memory: GuestMemoryMmap = GuestMemoryMmap::from_ranges(&[(ram, PAGES * page)]).unwrap();
+        let host = memory.get_host_address(ram).unwrap();
+
+        // A second mapping of the same pages: written through it, as the guest
+        // writes through stage 2, and still there once the first is replaced.
+        let (mut view, mut current, mut maximum) = (0, 0, 0);
+        // SAFETY: the source range is mapped and every out pointer is valid.
+        let result = unsafe {
+            mach_vm_remap(
+                mach_task_self_,
+                &mut view,
+                (PAGES * page) as u64,
+                0,
+                1, // VM_FLAGS_ANYWHERE
+                mach_task_self_,
+                host as u64,
+                0,
+                &mut current,
+                &mut maximum,
+                2, // VM_INHERIT_NONE
+            )
+        };
+        assert_eq!(result, 0);
+        // SAFETY: `view` maps this many bytes, and unmaps them when dropped.
+        let view = MachCowAlias {
+            address: view,
+            len: PAGES * page,
+        };
+        unsafe { std::ptr::write_bytes(view.address as *mut u8, 0xA5, view.len) };
+
+        let freed = 3..90;
+        let start = freed.start * page;
+        let len = freed.len() * page;
+        hvf::map_private_ram(start as u64, host as u64 + start as u64, len as u64, None).unwrap();
+
+        let (mut pages, mut count) = ([0_i32; PAGES], PAGES as u64);
+        // SAFETY: `pages` holds one entry for each page of the view.
+        let result = unsafe {
+            mach_vm_page_range_query(
+                mach_task_self_,
+                view.address,
+                view.len as u64,
+                pages.as_mut_ptr() as u64,
+                &mut count,
+            )
+        };
+        assert_eq!((result, count), (0, PAGES as u64));
+        for (index, page) in pages.into_iter().enumerate() {
+            let dirty = page & VM_PAGE_QUERY_PAGE_DIRTY != 0;
+            assert_eq!(dirty, !freed.contains(&index), "page {index}");
+        }
     }
 
     #[cfg(target_os = "macos")]
