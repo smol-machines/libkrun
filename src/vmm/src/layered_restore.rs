@@ -1563,6 +1563,125 @@ const COPY_CHUNK: usize = 64 << 20;
 /// this one is paused.
 const MAX_COPY_THREADS: usize = 8;
 
+/// The page size asked for where a whole block of it holds data. Most of a
+/// capture's time goes to the host making the delta's pages, one fault each, and
+/// 64 KiB pages take a sixteenth of the faults. Larger ones copy no faster, and
+/// a host with fragmented memory stalls to make them.
+const LARGE_PAGE: usize = 64 << 10;
+
+/// A writable shared view of a delta, made while forks are excluded.
+struct DeltaView {
+    start: usize,
+    reserved: usize,
+    reserved_len: usize,
+}
+
+impl DeltaView {
+    /// `large` asks for [`LARGE_PAGE`] pages, which a host gives shared memory
+    /// only where `hugepages-64kB/shmem_enabled` allows it; any other keeps its
+    /// base pages.
+    fn new(delta: &File, len: usize, large: bool) -> io::Result<Self> {
+        let reserved_len = len
+            .checked_add(LARGE_PAGE)
+            .ok_or_else(|| invalid("RAM delta too large to map"))?;
+        // A large page needs its address aligned like its offset in the file.
+        // SAFETY: a new reservation, which nothing else refers to.
+        let reserved = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                reserved_len,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        if reserved == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let view = Self {
+            start: (reserved as usize).next_multiple_of(LARGE_PAGE),
+            reserved: reserved as usize,
+            reserved_len,
+        };
+        let start = view.start as *mut libc::c_void;
+        // SAFETY: replaces part of the reservation made above.
+        let mapped = unsafe {
+            libc::mmap(
+                start,
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                delta.as_raw_fd(),
+                0,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        // A process forked while this writable mapping exists would keep one of
+        // its own, and the kernel refuses the write seal for as long as any
+        // such mapping lives. The VMM forks copy workers and guardians.
+        // SAFETY: the mapping made above.
+        if unsafe { libc::madvise(start, len, libc::MADV_DONTFORK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if large {
+            // Best effort: a kernel that refuses keeps its base pages.
+            // SAFETY: the mapping made above; the advice changes no contents.
+            unsafe { libc::madvise(start, len, libc::MADV_HUGEPAGE) };
+        }
+        Ok(view)
+    }
+
+    /// Remove the view, saying so if that fails: one left behind would keep the
+    /// delta from being sealed.
+    fn unmap(mut self) -> io::Result<()> {
+        let len = std::mem::take(&mut self.reserved_len);
+        // SAFETY: this view's own reservation, which nothing uses any more.
+        if unsafe { libc::munmap(self.reserved as *mut libc::c_void, len) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DeltaView {
+    fn drop(&mut self) {
+        if self.reserved_len > 0 {
+            // SAFETY: this view's own reservation, which nothing uses any more.
+            unsafe { libc::munmap(self.reserved as *mut libc::c_void, self.reserved_len) };
+        }
+    }
+}
+
+/// Copy one block's non-zero pages. A whole block with no zero page goes through
+/// the view that asks for large pages, which then hold nothing the base pages
+/// would not have held.
+///
+/// # Safety
+/// `plain` and `large` are where `bytes` belongs in two live writable views of
+/// one delta, and nothing else writes there.
+unsafe fn copy_block(bytes: &[u8], page: usize, plain: usize, large: usize) {
+    if bytes.len() == LARGE_PAGE && !bytes.chunks(page).any(is_zero) {
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), large as *mut u8, bytes.len());
+        }
+        return;
+    }
+    for (index, bytes) in bytes.chunks(page).enumerate() {
+        if !is_zero(bytes) {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    (plain + index * page) as *mut u8,
+                    bytes.len(),
+                );
+            }
+        }
+    }
+}
+
 /// Copy the non-zero pages of `ranges` (offsets into the region at `gpa`) into
 /// `delta` at the same offsets, `chunk` bytes at a time across up to
 /// [`MAX_COPY_THREADS`] threads; a zero page stays a hole, which reads back as
@@ -1590,33 +1709,10 @@ fn copy_into_delta(
     // MADV_DONTFORK alone leaves a fork window after mmap: an inherited
     // writable view would prevent F_SEAL_WRITE even after our view is gone.
     let mapping_setup = crate::fork_barrier::exclude_forks()?;
-    // SAFETY: a new shared mapping of the whole delta, written only by the
-    // workers below and unmapped before this returns.
-    let target = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            len,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED,
-            delta.as_raw_fd(),
-            0,
-        )
-    };
-    if target == libc::MAP_FAILED {
-        return Err(io::Error::last_os_error());
-    }
-    // A process forked while this writable mapping exists would keep one of
-    // its own, and the kernel refuses the write seal for as long as any such
-    // mapping lives. The VMM forks copy workers and guardians.
-    // SAFETY: the mapping made above.
-    if unsafe { libc::madvise(target, len, libc::MADV_DONTFORK) } < 0 {
-        let error = io::Error::last_os_error();
-        // SAFETY: the mapping made above, not yet shared with any worker.
-        unsafe { libc::munmap(target, len) };
-        return Err(error);
-    }
+    let plain = DeltaView::new(delta, len, false)?;
+    let large = DeltaView::new(delta, len, true)?;
     drop(mapping_setup);
-    let target = target as usize;
+    let (plain_at, large_at) = (plain.start, large.start);
     let chunks: Vec<(usize, usize)> = ranges
         .iter()
         .flat_map(|&(start, end)| {
@@ -1638,22 +1734,22 @@ fn copy_into_delta(
                 scope.spawn(|| {
                     while let Some(&(start, end)) = chunks.get(next.fetch_add(1, Ordering::Relaxed))
                     {
-                        for offset in (start..end).step_by(page) {
-                            let len = (end - offset).min(page);
-                            // SAFETY: `offset + len` is inside both the guest
+                        let mut offset = start;
+                        while offset < end {
+                            let block = (offset / LARGE_PAGE + 1) * LARGE_PAGE;
+                            let stop = block.min(end);
+                            // SAFETY: `offset..stop` is inside both the guest
                             // region and the delta, the guest is paused, and
                             // the chunks are disjoint, so no two workers write
                             // the same bytes.
                             unsafe {
-                                let from = (source + offset) as *const u8;
-                                if !is_zero(std::slice::from_raw_parts(from, len)) {
-                                    std::ptr::copy_nonoverlapping(
-                                        from,
-                                        (target + offset) as *mut u8,
-                                        len,
-                                    );
-                                }
+                                let bytes = std::slice::from_raw_parts(
+                                    (source + offset) as *const u8,
+                                    stop - offset,
+                                );
+                                copy_block(bytes, page, plain_at + offset, large_at + offset);
                             }
+                            offset = stop;
                         }
                     }
                 })
@@ -1665,10 +1761,8 @@ fn copy_into_delta(
                 .map_err(|_| io::Error::other("RAM capture worker panicked"))
         })
     });
-    // SAFETY: the mapping made above; every worker has finished with it.
-    if unsafe { libc::munmap(target as *mut libc::c_void, len) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    plain.unmap()?;
+    large.unmap()?;
     copied
 }
 
@@ -2277,6 +2371,39 @@ fn a_capture_split_across_threads_copies_every_range_exactly() {
     assert_eq!(
         unsafe { libc::fcntl(delta.as_raw_fd(), libc::F_ADD_SEALS, seals) },
         0
+    );
+}
+
+/// Whole blocks of data, a block with one zero page and a range that covers
+/// part of a block, side by side: every byte arrives, and nothing outside the
+/// ranges or in the zero page takes memory, whichever page size the host gave.
+#[test]
+fn full_and_partial_blocks_copy_exactly_what_was_written() {
+    use std::os::unix::fs::MetadataExt;
+    let page = host_page_size();
+    let size = 8 * LARGE_PAGE;
+    let zero = 2 * LARGE_PAGE + page;
+    let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), size)]).unwrap();
+    let mut wrote: Vec<u8> = (0..size).map(|at| (at / 7 % 251) as u8 + 1).collect();
+    wrote[zero..zero + page].fill(0);
+    memory.write_slice(&wrote, GuestAddress(0)).unwrap();
+    let ranges = [
+        (0, 3 * LARGE_PAGE),
+        (4 * LARGE_PAGE + page, 6 * LARGE_PAGE + page),
+    ];
+    let delta = crate::builder::create_guest_ram_memfd(size).unwrap();
+    copy_into_delta(&memory, 0, &delta, &ranges, COPY_CHUNK).unwrap();
+    let mut want = vec![0; size];
+    for (start, end) in ranges {
+        want[start..end].copy_from_slice(&wrote[start..end]);
+    }
+    let mut got = vec![0; size];
+    delta.read_exact_at(&mut got, 0).unwrap();
+    assert!(got == want);
+    let zero_pages = usize::from(page < LARGE_PAGE) * page;
+    assert_eq!(
+        delta.metadata().unwrap().blocks() * 512,
+        (5 * LARGE_PAGE - zero_pages) as u64
     );
 }
 
@@ -4166,21 +4293,28 @@ fn capture_timing_bench() {
     )
     .unwrap();
     let memory = base.restore().unwrap();
-    // A branch that wrote every page: half data, half zero (freed guest memory).
     let data = vec![0x5a_u8; page];
     let zero = vec![0_u8; page];
-    for index in 0..size / page {
-        let bytes = if index % 2 == 0 { &data } else { &zero };
-        memory
-            .write_slice(bytes, GuestAddress((index * page) as u64))
-            .unwrap();
+    // A branch that wrote every page: all data, then half of it zero (freed
+    // guest memory).
+    for (shape, zero_every) in [("all data", usize::MAX), ("half zero", 2)] {
+        for index in 0..size / page {
+            let bytes = if index % zero_every == 1 {
+                &zero
+            } else {
+                &data
+            };
+            memory
+                .write_slice(bytes, GuestAddress((index * page) as u64))
+                .unwrap();
+        }
+        let started = std::time::Instant::now();
+        let (_next, copied) = base.capture_quiesced(&memory).unwrap();
+        eprintln!(
+            "CAPTURE {gib} GiB {shape}, {copied} bytes copied in {:.3} s",
+            started.elapsed().as_secs_f64()
+        );
     }
-    let started = std::time::Instant::now();
-    let (_next, copied) = base.capture_quiesced(&memory).unwrap();
-    eprintln!(
-        "CAPTURE {gib} GiB written, {copied} bytes copied in {:.3} s",
-        started.elapsed().as_secs_f64()
-    );
 }
 
 #[test]
