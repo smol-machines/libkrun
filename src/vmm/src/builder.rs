@@ -2560,9 +2560,17 @@ pub(crate) fn memfd_backed_ram_enabled() -> bool {
 /// memory only gets when advised (and never where `shmem_enabled` is `never`).
 /// Anonymous RAM is mapped by `map_aligned_guest_ram` instead. Best-effort: a
 /// kernel that refuses keeps 4 KiB pages.
+///
+/// Not asked for on a host set to `never`: one that allows a single size, for
+/// the copies captures make, would otherwise give it to all of a guest's RAM.
 #[cfg(target_os = "linux")]
 fn advise_huge_pages(memory: &GuestMemoryMmap) {
     use vm_memory::GuestMemoryRegion;
+    if std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/shmem_enabled")
+        .is_ok_and(|setting| setting.contains("[never]"))
+    {
+        return;
+    }
     for region in memory.iter() {
         if let Ok(host) = memory.get_host_address(region.start_addr()) {
             // Safety: `host` and the region length describe a live mapping
