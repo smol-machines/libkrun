@@ -27,7 +27,6 @@ use super::proxy::{ListenerDesc, Proxy, ProxyError, ProxyStatus, ProxyUpdate, St
 use super::reaper::{ReapRequest, ReaperThread, apply_removal};
 use super::snapshot_gate::SnapshotGate;
 use super::sys;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
 use super::timesync::TimesyncThread;
 use super::tsi_dgram::TsiDgramProxy;
 use super::tsi_stream::TsiStreamProxy;
@@ -397,24 +396,21 @@ impl VsockMuxer {
         self.mem = Some(mem.clone());
         self.interrupt = Some(interrupt.clone());
 
-        // The guest wall-clock is synced from the host over a vsock DGRAM here on
-        // hypervisors without a paravirt clock the guest can read directly:
-        // macOS/HVF and Windows/WHP. (On Linux/KVM the guest uses kvmclock, so
-        // this is unnecessary.) Without it the WHP guest boots at ~1999 and all
-        // TLS cert validation fails ("certificate not yet valid").
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        {
-            debug!("[VSOCK_TIMING] starting TimesyncThread");
-            let timesync = TimesyncThread::new(
-                self.cid,
-                mem.clone(),
-                queue.clone(),
-                interrupt.clone(),
-                self.snapshot_gate.clone(),
-            );
-            timesync.run();
-            debug!("[VSOCK_TIMING] TimesyncThread started");
-        }
+        // Sync the guest wall-clock from the host over a vsock DGRAM. It stops
+        // while the host sleeps and is frozen across a pause or a restore. KVM
+        // does not catch it up either: after a suspend that resets the TSC, the
+        // guest's TSC goes on from its old value. A WHP guest also boots at
+        // ~1999. TLS cert validation fails on a clock that far off.
+        debug!("[VSOCK_TIMING] starting TimesyncThread");
+        let timesync = TimesyncThread::new(
+            self.cid,
+            mem.clone(),
+            queue.clone(),
+            interrupt.clone(),
+            self.snapshot_gate.clone(),
+        );
+        timesync.run();
+        debug!("[VSOCK_TIMING] TimesyncThread started");
 
         // Spawn the DNS worker (off-muxer blocking resolution) when DNS
         // filtering is active or a host forwarder takes the guest's DNS. The
@@ -1671,6 +1667,52 @@ impl VsockMuxer {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+
+    /// Without this a guest stays behind by however long its host slept.
+    #[test]
+    fn activation_sends_the_host_time_to_the_guest() {
+        use super::super::packet::VSOCK_PKT_HDR_SIZE;
+        use crate::legacy::DummyIrqChip;
+        use crate::virtio::queue::tests::VirtQueue as TestQueue;
+        use std::time::{Instant, SystemTime, UNIX_EPOCH};
+        use vm_memory::{Bytes, GuestAddress};
+
+        let host_ns = || {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            now.as_nanos() as u64
+        };
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+        let rx = TestQueue::new(GuestAddress(0x4000), &mem, 8);
+        rx.dtable[0].set(0x10000, (VSOCK_PKT_HDR_SIZE + 64) as u32, 2, 0);
+        rx.avail.ring[0].set(0);
+        rx.avail.idx.set(1);
+        let interrupt =
+            InterruptTransport::new(DummyIrqChip::new().into(), "time sync test".into()).unwrap();
+        let mut muxer = VsockMuxer::new(
+            3,
+            None,
+            None,
+            TsiFlags::empty(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+
+        let before = host_ns();
+        let queue = Arc::new(Mutex::new(rx.create_queue()));
+        muxer.activate(mem.clone(), queue, interrupt);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while rx.used.idx.get() == 0 {
+            assert!(Instant::now() < deadline, "the guest was sent no time");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let sent: u64 = mem
+            .read_obj(GuestAddress(0x10000 + VSOCK_PKT_HDR_SIZE as u64))
+            .unwrap();
+        assert!((before..=host_ns()).contains(&sent));
+    }
 
     #[test]
     fn queued_credit_cannot_arrive_after_newer_credit() {
