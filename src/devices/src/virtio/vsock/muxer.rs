@@ -1671,7 +1671,6 @@ impl VsockMuxer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
     /// Without this a guest stays behind by however long its host slept.
     #[test]
@@ -1845,148 +1844,58 @@ mod tests {
         assert!(pending.lock().unwrap().is_empty());
     }
 
-    /// Helper: create a VsockAddr from an IPv4 address.
-    fn sockaddr_v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> VsockAddr {
-        VsockAddr::Inet(SocketAddrV4::new(Ipv4Addr::new(a, b, c, d), port).into())
-    }
-
-    /// Helper: create a VsockAddr from an IPv6 address.
-    fn sockaddr_v6(addr: Ipv6Addr, port: u16) -> VsockAddr {
-        VsockAddr::Inet(SocketAddrV6::new(addr, port, 0, 0).into())
-    }
-
-    /// Test wrapper: extract the IP from an address and delegate to the shared
-    /// CIDR matcher (which lives in `dns_filter` and takes an `IpAddr`).
-    fn ip_matches_cidrs(addr: &VsockAddr, cidrs: &[(IpAddr, u8)]) -> bool {
-        let Some(ip) = addr.inet().map(|a| a.ip()) else {
-            return true;
-        };
-        super::super::dns_filter::ip_matches_cidrs(ip, cidrs)
-    }
-
+    /// Which destinations an allow-list lets a guest reach. All wrong rows are reported.
     #[test]
-    fn test_empty_cidrs_denies_all() {
-        let cidrs: Vec<(IpAddr, u8)> = vec![];
-        let addr = sockaddr_v4(10, 0, 0, 1, 80);
-        assert!(!ip_matches_cidrs(&addr, &cidrs));
-    }
+    fn an_address_matches_only_the_ranges_on_the_allow_list() {
+        type Ranges = &'static [(&'static str, u8)];
+        const TEN_8: Ranges = &[("10.0.0.0", 8)];
+        const LAN_16: Ranges = &[("192.168.0.0", 16)];
+        const TEN_8_OR_ONE_HOST: Ranges = &[("10.0.0.0", 8), ("1.1.1.1", 32)];
+        const V6_DOC_32: Ranges = &[("2001:db8::", 32)];
+        const HOST_BITS_SET: Ranges = &[("10.0.0.1", 8)];
+        const V4_LOOPBACK: Ranges = &[("127.0.0.1", 32)];
+        const V6_LOOPBACK: Ranges = &[("::1", 128)];
 
-    #[test]
-    fn test_exact_ipv4_match() {
-        let cidrs = vec![(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 32)];
-        assert!(ip_matches_cidrs(&sockaddr_v4(10, 0, 0, 1, 80), &cidrs));
-        assert!(!ip_matches_cidrs(&sockaddr_v4(10, 0, 0, 2, 80), &cidrs));
-    }
-
-    #[test]
-    fn test_ipv4_cidr_8() {
-        let cidrs = vec![(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 8)];
-        assert!(ip_matches_cidrs(&sockaddr_v4(10, 0, 0, 1, 80), &cidrs));
-        assert!(ip_matches_cidrs(
-            &sockaddr_v4(10, 255, 255, 255, 80),
-            &cidrs
-        ));
-        assert!(!ip_matches_cidrs(&sockaddr_v4(11, 0, 0, 1, 80), &cidrs));
-        assert!(!ip_matches_cidrs(&sockaddr_v4(192, 168, 1, 1, 80), &cidrs));
-    }
-
-    #[test]
-    fn test_ipv4_cidr_16() {
-        let cidrs = vec![(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 0)), 16)];
-        assert!(ip_matches_cidrs(&sockaddr_v4(192, 168, 0, 1, 80), &cidrs));
-        assert!(ip_matches_cidrs(
-            &sockaddr_v4(192, 168, 255, 255, 80),
-            &cidrs
-        ));
-        assert!(!ip_matches_cidrs(&sockaddr_v4(192, 169, 0, 1, 80), &cidrs));
-    }
-
-    #[test]
-    fn test_ipv4_cidr_0_matches_all() {
-        let cidrs = vec![(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 0)];
-        assert!(ip_matches_cidrs(&sockaddr_v4(1, 2, 3, 4, 80), &cidrs));
-        assert!(ip_matches_cidrs(
-            &sockaddr_v4(255, 255, 255, 255, 80),
-            &cidrs
-        ));
-    }
-
-    #[test]
-    fn test_multiple_cidrs() {
-        let cidrs = vec![
-            (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 8),
-            (IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 32),
-        ];
-        assert!(ip_matches_cidrs(&sockaddr_v4(10, 0, 0, 5, 80), &cidrs));
-        assert!(ip_matches_cidrs(&sockaddr_v4(1, 1, 1, 1, 53), &cidrs));
-        assert!(!ip_matches_cidrs(&sockaddr_v4(8, 8, 8, 8, 53), &cidrs));
-    }
-
-    #[test]
-    fn test_ipv6_exact_match() {
-        let cidrs = vec![(IpAddr::V6(Ipv6Addr::LOCALHOST), 128)];
-        assert!(ip_matches_cidrs(
-            &sockaddr_v6(Ipv6Addr::LOCALHOST, 80),
-            &cidrs
-        ));
-        assert!(!ip_matches_cidrs(
-            &sockaddr_v6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 2), 80),
-            &cidrs
-        ));
-    }
-
-    #[test]
-    fn test_ipv6_cidr_64() {
-        let cidrs = vec![(
-            IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0)),
-            32,
-        )];
-        assert!(ip_matches_cidrs(
-            &sockaddr_v6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 80),
-            &cidrs
-        ));
-        assert!(ip_matches_cidrs(
-            &sockaddr_v6(Ipv6Addr::new(0x2001, 0xdb8, 0xffff, 0, 0, 0, 0, 0), 80),
-            &cidrs
-        ));
-        assert!(!ip_matches_cidrs(
-            &sockaddr_v6(Ipv6Addr::new(0x2001, 0xdb9, 0, 0, 0, 0, 0, 0), 80),
-            &cidrs
-        ));
-    }
-
-    #[test]
-    fn test_ipv6_cidr_0_matches_all() {
-        let cidrs = vec![(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)];
-        assert!(ip_matches_cidrs(
-            &sockaddr_v6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1), 80),
-            &cidrs
-        ));
-    }
-
-    #[test]
-    fn test_v4_addr_v6_cidr_no_match() {
-        // IPv4 address should not match IPv6 CIDR
-        let cidrs = vec![(IpAddr::V6(Ipv6Addr::LOCALHOST), 128)];
-        assert!(!ip_matches_cidrs(&sockaddr_v4(127, 0, 0, 1, 80), &cidrs));
-    }
-
-    #[test]
-    fn test_v6_addr_v4_cidr_no_match() {
-        // IPv6 address should not match IPv4 CIDR
-        let cidrs = vec![(IpAddr::V4(Ipv4Addr::LOCALHOST), 32)];
-        assert!(!ip_matches_cidrs(
-            &sockaddr_v6(Ipv6Addr::LOCALHOST, 80),
-            &cidrs
-        ));
-    }
-
-    #[test]
-    fn test_non_canonical_cidr() {
-        // 10.0.0.1/8 — host bits set in CIDR network, should still match 10.x.x.x
-        let cidrs = vec![(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 8)];
-        assert!(ip_matches_cidrs(&sockaddr_v4(10, 99, 99, 99, 80), &cidrs));
-        assert!(!ip_matches_cidrs(&sockaddr_v4(11, 0, 0, 0, 80), &cidrs));
+        let wrong: Vec<_> = [
+            ("an empty list", &[] as Ranges, "10.0.0.1:80", false),
+            ("one address", &[("10.0.0.1", 32)], "10.0.0.1:80", true),
+            ("its neighbour", &[("10.0.0.1", 32)], "10.0.0.2:80", false),
+            ("/8, first host", TEN_8, "10.0.0.1:80", true),
+            ("/8, last address", TEN_8, "10.255.255.255:80", true),
+            ("/8, next block", TEN_8, "11.0.0.1:80", false),
+            ("/8, other private", TEN_8, "192.168.1.1:80", false),
+            ("/16, first host", LAN_16, "192.168.0.1:80", true),
+            ("/16, last address", LAN_16, "192.168.255.255:80", true),
+            ("/16, next block", LAN_16, "192.169.0.1:80", false),
+            ("v4 /0", &[("0.0.0.0", 0)], "1.2.3.4:80", true),
+            ("v4 /0, last", &[("0.0.0.0", 0)], "255.255.255.255:80", true),
+            ("first of two", TEN_8_OR_ONE_HOST, "10.0.0.5:80", true),
+            ("second of two", TEN_8_OR_ONE_HOST, "1.1.1.1:53", true),
+            ("neither of two", TEN_8_OR_ONE_HOST, "8.8.8.8:53", false),
+            ("v6 loopback", V6_LOOPBACK, "[::1]:80", true),
+            ("v6 loopback's neighbour", V6_LOOPBACK, "[::2]:80", false),
+            ("v6 /32, first host", V6_DOC_32, "[2001:db8::1]:80", true),
+            ("v6 /32, far", V6_DOC_32, "[2001:db8:ffff::]:80", true),
+            ("v6 /32, next block", V6_DOC_32, "[2001:db9::]:80", false),
+            ("v6 /0, link-local", &[("::", 0)], "[fe80::1]:80", true),
+            ("v4 loopback, v6 range", V6_LOOPBACK, "127.0.0.1:80", false),
+            ("v6 loopback, v4 range", V4_LOOPBACK, "[::1]:80", false),
+            ("host bits set", HOST_BITS_SET, "10.99.99.99:80", true),
+            ("host bits, next block", HOST_BITS_SET, "11.0.0.0:80", false),
+        ]
+        .into_iter()
+        .filter(|(_, ranges, addr, allowed)| {
+            let ranges: Vec<(IpAddr, u8)> = ranges
+                .iter()
+                .map(|(ip, prefix)| (ip.parse().unwrap(), *prefix))
+                .collect();
+            let addr = VsockAddr::Inet(addr.parse().unwrap());
+            let ip = addr.inet().unwrap().ip();
+            super::super::dns_filter::ip_matches_cidrs(ip, &ranges) != *allowed
+        })
+        .map(|(case, ..)| case)
+        .collect();
+        assert!(wrong.is_empty(), "wrong answer for {wrong:?}");
     }
 
     /// A proxy that asks to be removed immediately from every path that returns
