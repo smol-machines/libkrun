@@ -159,6 +159,8 @@ pub struct ProxyUpdate {
     pub new_proxy: Option<(u32, Socket, Family, NewProxyType)>,
     pub push_accept: Option<(u64, u64)>,
     pub push_credit_req: Option<MuxerRx>,
+    /// Call [`Proxy::retry_connect`] at this time.
+    pub retry_connect: Option<Instant>,
 }
 
 impl fmt::Display for ProxyError {
@@ -297,6 +299,10 @@ pub trait Proxy: Send {
         ProxyUpdate::default()
     }
     fn push_op_request(&self) {}
+    /// Ask a guest that refused this host connection for it again.
+    fn retry_connect(&mut self) -> ProxyUpdate {
+        ProxyUpdate::default()
+    }
     fn process_op_response(&mut self, pkt: &VsockPacket) -> ProxyUpdate;
     fn enqueue_accept(&mut self) {}
     fn push_accept_rsp(&self, _result: i32) {}

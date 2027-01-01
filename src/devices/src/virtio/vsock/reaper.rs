@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 
 use super::muxer::{ProxyHandle, ProxyMap};
 use super::proxy::{Proxy, ProxyRemoval};
+use super::snapshot_gate::SnapshotGate;
+use crate::virtio::InterruptTransport;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 
 // Allow the guest to consume the reset before removing a closed proxy.
@@ -16,6 +18,8 @@ type WeakProxy = Weak<Mutex<Box<dyn Proxy>>>;
 enum ReapKind {
     Closed,
     Drain,
+    /// Not a removal: the proxy asks the guest for its connection again.
+    RetryConnect,
 }
 
 pub struct ReapRequest {
@@ -44,6 +48,7 @@ pub(super) fn apply_removal(
         let deadline = match kind {
             ReapKind::Closed => Some(Instant::now() + TIMEOUT),
             ReapKind::Drain => source.lock().unwrap().drain_deadline(),
+            ReapKind::RetryConnect => None,
         };
         if let (Some(sender), Some(deadline)) = (sender, deadline)
             && sender
@@ -67,10 +72,30 @@ pub(super) fn apply_removal(
     }
 }
 
+/// Have the reaper, which already keeps time for the muxer, call
+/// [`Proxy::retry_connect`] at `at`.
+pub(super) fn schedule_connect_retry(
+    sender: &Sender<ReapRequest>,
+    id: u64,
+    source: &ProxyHandle,
+    at: Instant,
+) {
+    let _ = sender.send(ReapRequest {
+        id,
+        proxy: Arc::downgrade(source),
+        kind: ReapKind::RetryConnect,
+        deadline: at,
+    });
+}
+
 pub struct ReaperThread {
     receiver: Receiver<ReapRequest>,
     proxy_map: ProxyMap,
     released_map: HashMap<u64, ReapRequest>,
+    retries: Vec<ReapRequest>,
+    /// Tells the guest of a request put in its queue, and stops them being put
+    /// there while a snapshot is taken.
+    guest: Option<(InterruptTransport, Arc<SnapshotGate>)>,
 }
 
 impl ReaperThread {
@@ -79,10 +104,62 @@ impl ReaperThread {
             receiver,
             proxy_map,
             released_map: HashMap::new(),
+            retries: Vec::new(),
+            guest: None,
         }
     }
 
+    pub(super) fn retrying_connects(
+        mut self,
+        interrupt: InterruptTransport,
+        host_event_gate: Arc<SnapshotGate>,
+    ) -> Self {
+        self.guest = Some((interrupt, host_event_gate));
+        self
+    }
+
+    /// Make the connect retries that are due, and return the time to the next.
+    fn retry_connects(&mut self, now: Instant) -> Duration {
+        let (due, later) = self
+            .retries
+            .drain(..)
+            .partition::<Vec<_>, _>(|retry| retry.deadline <= now);
+        self.retries = later;
+        if !due.is_empty() {
+            // Like the muxer thread, enter before taking a proxy's lock, which
+            // is then held while its packet waits for the guest's RX queue.
+            let _activity = self.guest.as_ref().map(|(_, gate)| gate.enter());
+            let mut signal = false;
+            for retry in due {
+                let Some(source) = retry.proxy.upgrade() else {
+                    continue;
+                };
+                let update = source.lock().unwrap().retry_connect();
+                signal |= update.signal_queue;
+                apply_removal(
+                    &self.proxy_map,
+                    None,
+                    retry.id,
+                    &source,
+                    update.remove_proxy,
+                );
+            }
+            if signal && let Some((interrupt, _)) = &self.guest {
+                interrupt.signal_used_queue();
+            }
+        }
+        self.retries
+            .iter()
+            .map(|retry| retry.deadline.saturating_duration_since(now))
+            .min()
+            .unwrap_or(Duration::MAX)
+    }
+
     fn register(&mut self, request: ReapRequest) {
+        if request.kind == ReapKind::RetryConnect {
+            self.retries.push(request);
+            return;
+        }
         let proxies = self.proxy_map.read().unwrap();
         let Some(live) = proxies.get(&request.id) else {
             return;
@@ -142,7 +219,8 @@ impl ReaperThread {
 
     fn work(&mut self) {
         loop {
-            let timeout = self.check_expiration(Instant::now());
+            let now = Instant::now();
+            let timeout = self.check_expiration(now).min(self.retry_connects(now));
             match self.receiver.recv_timeout(timeout) {
                 Ok(request) => self.register(request),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -239,6 +317,13 @@ mod tests {
         fn process_event(&mut self, _: EventSet) -> ProxyUpdate {
             unreachable!()
         }
+        fn retry_connect(&mut self) -> ProxyUpdate {
+            *self.0.lock().unwrap() = None;
+            ProxyUpdate {
+                remove_proxy: ProxyRemoval::Immediate,
+                ..Default::default()
+            }
+        }
     }
 
     fn proxy(deadline: Option<Instant>) -> (ProxyHandle, Arc<Mutex<Option<Instant>>>) {
@@ -280,6 +365,30 @@ mod tests {
         assert!(
             weak.upgrade().is_none(),
             "scheduled request retained socket ownership"
+        );
+    }
+
+    #[test]
+    fn a_connect_retry_runs_when_due_and_only_for_the_proxy_that_asked() {
+        let (sender, receiver) = crossbeam_channel::unbounded();
+        let now = Instant::now();
+        let due = now + Duration::from_millis(5);
+        let (gone, _) = proxy(None);
+        let (source, retried) = proxy(Some(now));
+        let map: ProxyMap = Arc::new(RwLock::new(HashMap::from([(1, source.clone())])));
+        let mut reaper = ReaperThread::new(receiver, map.clone());
+        for asked in [&gone, &source] {
+            schedule_connect_retry(&sender, 1, asked, due);
+            reaper.register(reaper.receiver.try_recv().unwrap());
+        }
+        drop(gone);
+        assert_eq!(reaper.retry_connects(now), Duration::from_millis(5));
+        assert!(retried.lock().unwrap().is_some());
+        assert_eq!(reaper.retry_connects(due), Duration::MAX);
+        assert!(retried.lock().unwrap().is_none());
+        assert!(
+            map.read().unwrap().is_empty(),
+            "its removal was not applied"
         );
     }
 
