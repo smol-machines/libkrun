@@ -86,27 +86,43 @@ fn connecting(ip: IpAddr, listening: bool) -> (TsiStreamProxy, Option<Socket>) {
     (proxy, destination)
 }
 
-fn check_connect_result(events: EventSet, listening: bool) {
-    for ip in [
-        Ipv4Addr::LOCALHOST.into(),
-        std::net::Ipv6Addr::LOCALHOST.into(),
+#[test]
+fn a_finished_connect_reports_the_socket_result() {
+    for (case, events, listening) in [
+        ("writable, refused", EventSet::OUT, false),
+        ("writable, accepted", EventSet::OUT, true),
+        ("hung up", EventSet::OUT | EventSet::HANG_UP, false),
+        #[cfg(target_os = "linux")]
+        ("error only", EventSet::ERROR, false),
     ] {
-        let (mut proxy, _destination) = connecting(ip, listening);
-        // Readiness is only a notification. In particular, OUT can indicate
-        // either success or failure; SO_ERROR carries the actual result.
-        let update = proxy.process_event(events);
-        let expected = if listening { 0 } else { -LINUX_ECONNREFUSED };
-        assert!(matches!(proxy.rxq.lock().unwrap().pop(),
-            Some(MuxerRx::ConnResponse { result, peer_port: 7300, .. }) if result == expected));
-        assert!(proxy.rxq.lock().unwrap().is_empty());
-        assert!(update.signal_queue);
-        assert!(update.polling.unwrap().2.is_empty());
-        if listening {
-            assert_eq!(proxy.status, ProxyStatus::Connected);
-            assert!(matches!(update.remove_proxy, ProxyRemoval::Keep));
-        } else {
-            assert_eq!(proxy.status, ProxyStatus::Closed);
-            assert!(matches!(update.remove_proxy, ProxyRemoval::Deferred));
+        for ip in [
+            Ipv4Addr::LOCALHOST.into(),
+            std::net::Ipv6Addr::LOCALHOST.into(),
+        ] {
+            let case = format!("{case}, {ip}");
+            let (mut proxy, _destination) = connecting(ip, listening);
+            // Readiness is only a notification. In particular, OUT can indicate
+            // either success or failure; SO_ERROR carries the actual result.
+            let update = proxy.process_event(events);
+            let expected = if listening { 0 } else { -LINUX_ECONNREFUSED };
+            let reply = proxy.rxq.lock().unwrap().pop();
+            assert!(
+                matches!(reply, Some(MuxerRx::ConnResponse { result, peer_port: 7300, .. }) if result == expected),
+                "{case}: {reply:?}"
+            );
+            assert!(proxy.rxq.lock().unwrap().is_empty(), "{case}");
+            assert!(update.signal_queue, "{case}");
+            assert!(update.polling.unwrap().2.is_empty(), "{case}");
+            if listening {
+                assert_eq!(proxy.status, ProxyStatus::Connected, "{case}");
+                assert!(matches!(update.remove_proxy, ProxyRemoval::Keep), "{case}");
+            } else {
+                assert_eq!(proxy.status, ProxyStatus::Closed, "{case}");
+                assert!(
+                    matches!(update.remove_proxy, ProxyRemoval::Deferred),
+                    "{case}"
+                );
+            }
         }
     }
 }
@@ -234,27 +250,6 @@ fn a_stream_without_credit_asks_once_and_resumes_on_the_first_grant() {
     mem.read_slice(&mut bytes, GuestAddress(0xb000 + 44))
         .unwrap();
     assert_eq!(&bytes, b"ok");
-}
-
-#[test]
-fn writable_connect_reports_pending_socket_error() {
-    check_connect_result(EventSet::OUT, false);
-}
-
-#[test]
-fn writable_connect_reports_success() {
-    check_connect_result(EventSet::OUT, true);
-}
-
-#[test]
-fn hung_up_connect_reports_pending_socket_error() {
-    check_connect_result(EventSet::OUT | EventSet::HANG_UP, false);
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn error_only_connect_reports_pending_socket_error() {
-    check_connect_result(EventSet::ERROR, false);
 }
 
 fn get_address(proxy: &mut TsiStreamProxy, peer: bool) -> SocketAddr {
