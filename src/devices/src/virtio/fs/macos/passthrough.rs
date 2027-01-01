@@ -73,10 +73,69 @@ struct InodeAltKey {
     dev: i32,
 }
 
+/// How the host reaches an inode by path.
+#[derive(Clone)]
+enum Place {
+    /// By its number, through volfs: the path follows the inode whatever it is
+    /// renamed to.
+    Volfs,
+    /// By this path, free of symlinks when it was recorded. A network mount
+    /// has no volfs paths.
+    Path(PathBuf),
+    /// By its name in a directory, so a renamed directory takes along
+    /// everything beneath it.
+    Child(Arc<InodeData>, CString),
+}
+
+/// macOS resolves what follows this prefix without crossing a symlink, or
+/// fails. Unlike a volfs path, a path of names can come to lead through a link
+/// the guest puts in the place of a directory, and out of the share.
+const NOFOLLOW: &str = "/.nofollow";
+
+impl Place {
+    /// Whether volfs has the inode `st` describes.
+    fn has_volfs(dev: i32, ino: u64) -> bool {
+        #[cfg(test)]
+        if NO_VOLFS.get() {
+            return false;
+        }
+        CString::new(format!("/.vol/{dev}/{ino}"))
+            .ok()
+            .and_then(|path| lstat(&path, false).ok())
+            .is_some_and(|st| (st.st_dev, st.st_ino) == (dev, ino))
+    }
+
+    /// The place of an inode found at the host path `path`.
+    fn of_path(path: &Path, dev: i32, ino: u64) -> io::Result<Self> {
+        if Self::has_volfs(dev, ino) {
+            return Ok(Self::Volfs);
+        }
+        let path = std::fs::canonicalize(path)?;
+        // Older macOS has no such prefix, and no other way to rule out a link.
+        std::fs::symlink_metadata(
+            Path::new(NOFOLLOW).join(path.strip_prefix("/").unwrap_or(&path)),
+        )
+        .map_err(|_| io::Error::from_raw_os_error(libc::ENOTSUP))?;
+        Ok(Self::Path(path))
+    }
+
+    /// The place of an inode looked up as `name` in `parent`.
+    fn of_child(parent: &Arc<InodeData>, name: &CStr, dev: i32, ino: u64) -> Self {
+        let parent_in_volfs = matches!(*parent.place.lock().unwrap(), Self::Volfs);
+        if (dev == parent.dev && parent_in_volfs)
+            || (dev != parent.dev && Self::has_volfs(dev, ino))
+        {
+            return Self::Volfs;
+        }
+        Self::Child(parent.clone(), name.to_owned())
+    }
+}
+
 struct InodeData {
     inode: Inode,
     ino: u64,
     dev: i32,
+    place: Mutex<Place>,
     refcount: AtomicU64,
     unlinked_fd: AtomicI64,
     /// The override xattr's values as last read or written for this file,
@@ -90,6 +149,64 @@ struct InodeData {
     /// `KIND_UNKNOWN` until first needed. Read from the host, never from the
     /// guest-visible mode, which an override can change.
     kind: AtomicU8,
+}
+
+impl InodeData {
+    /// The host path of the inode, or of `name` in it. It names the inode
+    /// itself, which may be a symlink.
+    fn host_path(&self, name: Option<&CStr>) -> io::Result<CString> {
+        let mut names: Vec<CString> = name.map(CStr::to_owned).into_iter().collect();
+        let mut place = self.place.lock().unwrap().clone();
+        let (mut dev, mut ino) = (self.dev, self.ino);
+        let mut by_name = false;
+        let mut path = loop {
+            match place {
+                Place::Volfs => {
+                    let prefix = if by_name { NOFOLLOW } else { "" };
+                    break format!("{prefix}/.vol/{dev}/{ino}").into_bytes();
+                }
+                Place::Path(path) => {
+                    let mut full = NOFOLLOW.as_bytes().to_vec();
+                    full.extend_from_slice(path.as_os_str().as_bytes());
+                    break full;
+                }
+                Place::Child(parent, name) => {
+                    by_name = true;
+                    names.push(name);
+                    // No path is this deep; a server that lists a directory
+                    // inside itself would never reach the top.
+                    if names.len() > libc::PATH_MAX as usize {
+                        return Err(linux_error(io::Error::from_raw_os_error(libc::ELOOP)));
+                    }
+                    (dev, ino) = (parent.dev, parent.ino);
+                    place = parent.place.lock().unwrap().clone();
+                }
+            }
+        };
+        for name in names.iter().rev() {
+            path.push(b'/');
+            path.extend_from_slice(name.to_bytes());
+        }
+        CString::new(path).map_err(|_| einval())
+    }
+
+    /// [`Self::host_path`], once the inode is known to still be there. A name
+    /// can come to lead to another file, or to none, when something else
+    /// changes the mount; ESTALE has the guest look the name up again.
+    fn checked_host_path(&self, name: Option<&CStr>) -> io::Result<CString> {
+        if !self.in_volfs() {
+            let same = lstat(&self.host_path(None)?, false)
+                .is_ok_and(|st| (st.st_dev, st.st_ino) == (self.dev, self.ino));
+            if !same {
+                return Err(linux_error(io::Error::from_raw_os_error(libc::ESTALE)));
+            }
+        }
+        self.host_path(name)
+    }
+
+    fn in_volfs(&self) -> bool {
+        matches!(*self.place.lock().unwrap(), Place::Volfs)
+    }
 }
 
 const KIND_UNKNOWN: u8 = 0;
@@ -302,6 +419,13 @@ fn guest_dirent_type(dev: libc::dev_t, ino: u64, host_type: u8) -> u8 {
         }
         _ => host_type,
     }
+}
+
+// Stands in for a network mount, which has no volfs.
+#[cfg(test)]
+thread_local! {
+    static NO_VOLFS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 struct HandleData {
@@ -864,15 +988,14 @@ impl PassthroughFs {
     }
 
     fn host_path_for_inode(data: &InodeData) -> io::Result<PathBuf> {
-        let volfs =
-            CString::new(format!("/.vol/{}/{}", data.dev, data.ino)).map_err(|_| einval())?;
-        let st = lstat(&volfs, false)?;
+        let host_path = data.host_path(None)?;
+        let st = lstat(&host_path, false)?;
         let mut flags = libc::O_RDONLY | libc::O_CLOEXEC;
         if st.st_mode & libc::S_IFMT == libc::S_IFLNK {
             flags |= libc::O_SYMLINK;
         }
-        // SAFETY: `volfs` is NUL-terminated and the return value is checked.
-        let fd = unsafe { libc::open(volfs.as_ptr(), flags) };
+        // SAFETY: `host_path` is NUL-terminated and the return value is checked.
+        let fd = unsafe { libc::open(host_path.as_ptr(), flags) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -1036,6 +1159,7 @@ impl PassthroughFs {
         let f = unsafe { File::from_raw_fd(fd) };
 
         let st = fstat(f.as_raw_fd(), true)?;
+        let place = Place::of_path(Path::new(&self.cfg.root_dir), st.st_dev, st.st_ino)?;
 
         let mut inodes = self.inodes.write().unwrap();
 
@@ -1050,6 +1174,7 @@ impl PassthroughFs {
                 inode: fuse::ROOT_ID,
                 ino: st.st_ino,
                 dev: st.st_dev,
+                place: Mutex::new(place),
                 refcount: AtomicU64::new(2),
                 unlinked_fd: AtomicI64::new(-1),
                 override_cache: Mutex::new(None),
@@ -1070,12 +1195,13 @@ impl PassthroughFs {
     /// Register the inode `st` describes (from an `lstat` during lookup) and
     /// return its entry, reusing the existing nodeid when the same host inode is
     /// already known. `parent_dev` decides whether a directory is announced as a
-    /// submount.
+    /// submount. `place` is where it was found.
     fn register_lookup(
         &self,
         st: bindings::stat64,
         parent_dev: i32,
         over: Override,
+        place: Place,
     ) -> io::Result<Entry> {
         let mut attr_flags: u32 = 0;
 
@@ -1095,6 +1221,10 @@ impl PassthroughFs {
         let inode = if let Some(data) = data {
             // Matches with the release store in `forget`.
             data.refcount.fetch_add(1, Ordering::Acquire);
+            // The name it goes by now. The share's root keeps its own path.
+            if data.inode != fuse::ROOT_ID && !data.in_volfs() {
+                *data.place.lock().unwrap() = place;
+            }
             *data.override_cache.lock().unwrap() = Some(CachedOverride {
                 over,
                 ctime: ctime_of(&st),
@@ -1115,6 +1245,7 @@ impl PassthroughFs {
                     inode,
                     ino: st.st_ino,
                     dev: st.st_dev,
+                    place: Mutex::new(place),
                     refcount: AtomicU64::new(1),
                     unlinked_fd: AtomicI64::new(-1),
                     metadata_lock: Mutex::new(()),
@@ -1134,7 +1265,7 @@ impl PassthroughFs {
             generation: 0,
             attr: st,
             attr_flags,
-            attr_timeout: self.cfg.attr_timeout,
+            attr_timeout: self.attr_timeout(inode),
             entry_timeout: self.cfg.entry_timeout,
         })
     }
@@ -1155,7 +1286,8 @@ impl PassthroughFs {
         let st = lstat(&c_path, true)?;
         let over = get_xattr_lstat(&c_path, st)?;
         let st = self.view(st, over)?;
-        self.register_lookup(st, root_dev, over)
+        let place = Place::of_path(path, st.st_dev, st.st_ino).map_err(linux_error)?;
+        self.register_lookup(st, root_dev, over, place)
     }
 
     /// The host path an inode currently names, if it is still reachable.
@@ -1284,6 +1416,23 @@ impl PassthroughFs {
                 let Some((dev, ino)) = identity else {
                     continue;
                 };
+                let root = match snap.share {
+                    Some(id) => share_roots.get(&id).map(PathBuf::as_path),
+                    None => Some(Path::new(&self.cfg.root_dir)),
+                };
+                let place = match (root, &snap.relative_path) {
+                    (Some(root), Some(relative)) if !Place::has_volfs(dev, ino) => {
+                        match std::fs::canonicalize(root) {
+                            Ok(root) if relative.is_empty() => Place::Path(root),
+                            Ok(root) => Place::Path(root.join(relative)),
+                            Err(error) => {
+                                warn!("fs restore: resolve {root:?} failed: {error}");
+                                continue;
+                            }
+                        }
+                    }
+                    _ => Place::Volfs,
+                };
                 inodes.insert(
                     snap.nodeid,
                     InodeAltKey { ino, dev },
@@ -1291,6 +1440,7 @@ impl PassthroughFs {
                         inode: snap.nodeid,
                         ino,
                         dev,
+                        place: Mutex::new(place),
                         refcount: AtomicU64::new(snap.refcount),
                         unlinked_fd: AtomicI64::new(-1),
                         override_cache: Mutex::new(None),
@@ -1350,10 +1500,6 @@ impl PassthroughFs {
             .cloned()
             .ok_or_else(ebadf)?;
 
-        let cstr =
-            CString::new(format!("/.vol/{}/{}", data.dev, data.ino)).map_err(|_| einval())?;
-        debug!("inode_to_handle: path={}", cstr.to_string_lossy());
-
         if supports_fd {
             let unlinked_fd = data.unlinked_fd.load(Ordering::Acquire);
             if unlinked_fd >= 0 {
@@ -1361,10 +1507,63 @@ impl PassthroughFs {
             }
         }
 
+        let cstr = match data.checked_host_path(None) {
+            // Its name is gone, but the guest has it open: go on with that.
+            Err(error) if supports_fd => match self.adopt_open_fd(&data) {
+                Some(fd) => return Ok(InodeHandle::Fd(fd)),
+                None => return Err(error),
+            },
+            path => path?,
+        };
+        debug!("inode_to_handle: path={}", cstr.to_string_lossy());
+
         // This path names the inode itself, which may be a symlink: every xattr
         // call on it passes XATTR_NOFOLLOW, or a link's attributes are read
         // from (and written to) whatever its target resolves to on the host.
         Ok(InodeHandle::Path(cstr))
+    }
+
+    /// Give the inode a descriptor of its own from one the guest has open.
+    fn adopt_open_fd(&self, data: &InodeData) -> Option<RawFd> {
+        let open = self
+            .handles
+            .read()
+            .unwrap()
+            .values()
+            .filter(|handle| handle.inode == data.inode)
+            .max_by_key(|handle| {
+                let fd = handle.file.read().unwrap().as_raw_fd();
+                // SAFETY: F_GETFL only reads the flags of a live descriptor.
+                unsafe { libc::fcntl(fd, libc::F_GETFL) & libc::O_ACCMODE }
+            })
+            .cloned()?;
+        let file = open.file.read().unwrap();
+        // SAFETY: duplicates a live descriptor; the result is checked.
+        let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        if fd < 0 {
+            return None;
+        }
+        // Closed in `forget_one`, like the descriptor of an unlinked file.
+        match data
+            .unlinked_fd
+            .compare_exchange(-1, fd.into(), Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => Some(fd),
+            Err(earlier) => {
+                // SAFETY: `fd` was made above and nothing else has it.
+                unsafe { libc::close(fd) };
+                Some(earlier as RawFd)
+            }
+        }
+    }
+
+    /// How long the guest may trust a file's attributes. Nothing says when a
+    /// file on a network mount changes, and a stale size would cut a read short.
+    fn attr_timeout(&self, inode: Inode) -> Duration {
+        match self.inode_data(inode) {
+            Some(data) if !data.in_volfs() => Duration::ZERO,
+            _ => self.cfg.attr_timeout,
+        }
     }
 
     fn name_to_path(&self, parent: Inode, name: &CStr) -> io::Result<CString> {
@@ -1386,9 +1585,7 @@ impl PassthroughFs {
         // resolve the child against wherever the link points on the host.
         let kind = match data.kind.load(Ordering::Relaxed) {
             KIND_UNKNOWN => {
-                let volfs = CString::new(format!("/.vol/{}/{}", data.dev, data.ino))
-                    .map_err(|_| einval())?;
-                let kind = kind_of(&lstat(&volfs, true)?);
+                let kind = kind_of(&lstat(&data.host_path(None)?, true)?);
                 data.kind.store(kind, Ordering::Relaxed);
                 kind
             }
@@ -1398,13 +1595,7 @@ impl PassthroughFs {
             return Err(linux_error(io::Error::from_raw_os_error(libc::ENOTDIR)));
         }
 
-        let cstr = CString::new(format!(
-            "/.vol/{}/{}/{}",
-            data.dev,
-            data.ino,
-            name.to_string_lossy()
-        ))
-        .map_err(|_| einval())?;
+        let cstr = data.checked_host_path(Some(name))?;
         debug!("name_to_path: path={}", cstr.to_string_lossy());
         Ok(cstr)
     }
@@ -1817,6 +2008,24 @@ impl PassthroughFs {
         data
     }
 
+    fn guest_has_open(&self, dev: i32, ino: u64) -> bool {
+        let inode = self
+            .inodes
+            .read()
+            .unwrap()
+            .get_alt(&InodeAltKey { ino, dev })
+            .map(|data| data.inode);
+        inode.is_some_and(|inode| {
+            self.inode_fds.lock().unwrap().map.contains_key(&inode)
+                || self
+                    .handles
+                    .read()
+                    .unwrap()
+                    .values()
+                    .any(|handle| handle.inode == inode)
+        })
+    }
+
     /// The inode's record, if the guest still holds it.
     fn inode_data(&self, inode: Inode) -> Option<Arc<InodeData>> {
         self.inodes.read().unwrap().get(&inode).cloned()
@@ -1873,6 +2082,24 @@ impl PassthroughFs {
         )
     }
 
+    /// Record the guest's owner and mode on a file it has just made. A network
+    /// mount can refuse any one xattr, so a plain file there keeps the host's
+    /// owner and carries its mode itself. Other types exist only in the xattr.
+    fn record_new(&self, parent: Inode, file: &InodeHandle, written: Override) -> io::Result<()> {
+        let (uid, gid, mode) = written;
+        let Err(e) = set_xattr_stat(file, None, uid.zip(gid), mode) else {
+            return Ok(());
+        };
+        let kind = mode.unwrap_or(0) as libc::mode_t & libc::S_IFMT;
+        let plain = matches!(kind, 0 | libc::S_IFREG | libc::S_IFDIR | libc::S_IFLNK);
+        if !plain || self.inode_data(parent).is_none_or(|data| data.in_volfs()) {
+            return Err(e);
+        }
+        warn!("could not record the guest's owner and mode: {e}");
+        apply_host_permissions(file, mode.unwrap_or(0o600));
+        Ok(())
+    }
+
     /// Look a name up. `known` is the override xattr a caller has just
     /// written for the file, which saves reading it back; otherwise it is
     /// read unless remembered for the file's current ctime.
@@ -1923,7 +2150,8 @@ impl PassthroughFs {
             }
         };
         let view = self.view(st, over)?;
-        let entry = self.register_lookup(view, parent_data.dev, over)?;
+        let place = Place::of_child(&parent_data, name, st.st_dev, st.st_ino);
+        let entry = self.register_lookup(view, parent_data.dev, over, place)?;
         // The guest opens a file without a request, and its volfs path goes when
         // the host replaces or deletes it, so keep it open from here. A failure
         // is left to the first read. Read-only: macOS kills an executable the
@@ -1931,6 +2159,9 @@ impl PassthroughFs {
         if known.is_none()
             && st.st_mode & libc::S_IFMT == libc::S_IFREG
             && self.zero_message_open.load(Ordering::Relaxed)
+            && self
+                .inode_data(entry.inode)
+                .is_some_and(|data| data.in_volfs())
             && !self
                 .inode_fds
                 .lock()
@@ -1971,13 +2202,22 @@ impl PassthroughFs {
             st => st?,
         };
 
-        Ok((st, self.cfg.attr_timeout))
+        Ok((st, self.attr_timeout(inode)))
     }
 
     /// Open the file whose entry `name` is about to go. `None` when another
     /// hard link still names it: its volfs path keeps resolving, and macOS
     /// kills an executable the host starts while a descriptor may write it.
-    fn grab_unlinked_fd(&self, parent_fd: RawFd, name: &CStr) -> io::Result<Option<RawFd>> {
+    ///
+    /// Outside volfs, only a file the guest has open: a network mount renames a
+    /// deleted file to `.nfs…` for as long as a descriptor holds it, and its
+    /// directory cannot be removed until then.
+    fn grab_unlinked_fd(
+        &self,
+        parent_fd: RawFd,
+        name: &CStr,
+        in_volfs: bool,
+    ) -> io::Result<Option<RawFd>> {
         // SAFETY: an all-zero stat is a valid value of the C struct.
         let mut st: bindings::stat64 = unsafe { std::mem::zeroed() };
         let res =
@@ -1985,7 +2225,12 @@ impl PassthroughFs {
         if res < 0 {
             return Err(io::Error::last_os_error());
         }
-        if st.st_mode & libc::S_IFMT == libc::S_IFREG && st.st_nlink > 1 {
+        let wanted = if in_volfs {
+            st.st_mode & libc::S_IFMT != libc::S_IFREG || st.st_nlink <= 1
+        } else {
+            self.guest_has_open(st.st_dev, st.st_ino)
+        };
+        if !wanted {
             return Ok(None);
         }
         // Later opens of the inode dup this descriptor, and a dup keeps its
@@ -2060,7 +2305,8 @@ impl PassthroughFs {
         // After unlinking this inode, we can't keep relying on getting a "/.vol/..." path
         // to operate on it. Before unlinking the inode, grab a file descriptor so we can
         // still operate on it. This one will be closed on "forget_one".
-        let unlinked_fd = match self.grab_unlinked_fd(fd, name) {
+        let in_volfs = self.inode_data(parent).is_none_or(|data| data.in_volfs());
+        let unlinked_fd = match self.grab_unlinked_fd(fd, name, in_volfs) {
             Ok(fd) => fd,
             Err(err) => {
                 warn!(
@@ -2324,8 +2570,14 @@ impl FileSystem for PassthroughFs {
         // descriptor per inode on the first handle-less request and keeps it
         // (see `file_for`). The server withdraws ATOMIC_O_TRUNC when this is
         // on: with no OPEN to carry the truncation, O_TRUNC must come as a
-        // SETATTR, which the kernel only sends without that flag.
-        let zero_message_open = capable.contains(FsOptions::ZERO_MESSAGE_OPEN);
+        // SETATTR, which the kernel only sends without that flag. Not on a
+        // network mount: others change its files, so an open must drop the
+        // pages the kernel holds, and a descriptor kept past the guest's own
+        // use of a file is what makes a delete there leave a `.nfs` file.
+        let zero_message_open = capable.contains(FsOptions::ZERO_MESSAGE_OPEN)
+            && self
+                .inode_data(fuse::ROOT_ID)
+                .is_some_and(|root| root.in_volfs());
         self.zero_message_open
             .store(zero_message_open, Ordering::Relaxed);
         if zero_message_open {
@@ -2451,7 +2703,7 @@ impl FileSystem for PassthroughFs {
             };
 
             let written = (Some(ctx.uid), Some(ctx.gid), Some(mode & !umask));
-            set_xattr_stat(&ihandle, None, written.0.zip(written.1), written.2)?;
+            self.record_new(parent, &ihandle, written)?;
             if !self.cfg.override_stat {
                 apply_host_permissions(&ihandle, mode & !umask);
             }
@@ -2594,7 +2846,7 @@ impl FileSystem for PassthroughFs {
             Some(ctx.gid),
             Some(libc::S_IFREG as u32 | (mode & !(umask & 0o777))),
         );
-        if let Err(e) = set_xattr_stat(&ihandle, None, written.0.zip(written.1), written.2) {
+        if let Err(e) = self.record_new(parent, &ihandle, written) {
             unsafe { libc::close(fd) };
             return Err(e);
         }
@@ -2925,7 +3177,7 @@ impl FileSystem for PassthroughFs {
             Some(st) => st,
             None => self.gstat(&ihandle, Some(&inode_data))?,
         };
-        Ok((st, self.cfg.attr_timeout))
+        Ok((st, self.attr_timeout(inode)))
     }
 
     fn rename(
@@ -2967,6 +3219,7 @@ impl FileSystem for PassthroughFs {
         // it *before* the rename, while its entry still exists. RENAME_SWAP
         // keeps both inodes linked and RENAME_EXCL never overwrites, so skip
         // those; best-effort otherwise (a non-overwriting rename finds nothing).
+        let in_volfs = self.inode_data(newdir).is_none_or(|data| data.in_volfs());
         let doomed_fd = if (flags as i32)
             & (bindings::LINUX_RENAME_EXCHANGE | bindings::LINUX_RENAME_NOREPLACE)
             == 0
@@ -2979,14 +3232,18 @@ impl FileSystem for PassthroughFs {
                     if newdir_fd < 0 {
                         None
                     } else {
-                        let grabbed = self.grab_unlinked_fd(newdir_fd, newname).ok().flatten();
+                        let grabbed = self
+                            .grab_unlinked_fd(newdir_fd, newname, in_volfs)
+                            .ok()
+                            .flatten();
                         unsafe { libc::close(newdir_fd) };
                         grabbed
                     }
                 }
-                Ok(InodeHandle::Fd(newdir_fd)) => {
-                    self.grab_unlinked_fd(newdir_fd, newname).ok().flatten()
-                }
+                Ok(InodeHandle::Fd(newdir_fd)) => self
+                    .grab_unlinked_fd(newdir_fd, newname, in_volfs)
+                    .ok()
+                    .flatten(),
                 Err(_) => None,
             }
         } else {
@@ -3032,6 +3289,11 @@ impl FileSystem for PassthroughFs {
 
             let entry = self.lookup(ctx, newdir, newname)?;
             self.forget(ctx, entry.inode, 1);
+            // The other inode of an exchange has a new name too.
+            if !in_volfs && ((flags as i32) & bindings::LINUX_RENAME_EXCHANGE) != 0 {
+                let entry = self.lookup(ctx, olddir, oldname)?;
+                self.forget(ctx, entry.inode, 1);
+            }
 
             Ok(())
         } else {
@@ -3073,7 +3335,7 @@ impl FileSystem for PassthroughFs {
             };
 
             let written = (Some(ctx.uid), Some(ctx.gid), Some(mode & !umask));
-            if let Err(e) = set_xattr_stat(&ihandle, None, written.0.zip(written.1), written.2) {
+            if let Err(e) = self.record_new(parent, &ihandle, written) {
                 unsafe { libc::close(fd) };
                 return Err(e);
             }
@@ -3143,7 +3405,7 @@ impl FileSystem for PassthroughFs {
 
             let mode = libc::S_IFLNK | 0o777;
             let written = (Some(ctx.uid), Some(ctx.gid), Some(mode as u32));
-            set_xattr_stat(&ihandle, None, written.0.zip(written.1), written.2)?;
+            self.record_new(parent, &ihandle, written)?;
             let mut entry = self.lookup_as(parent, name, Some(written))?;
             entry.attr.st_uid = ctx.uid;
             entry.attr.st_gid = ctx.gid;
@@ -5460,6 +5722,109 @@ mod tests {
         )
         .unwrap();
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A network mount has no volfs, so its files are reached by name.
+    #[test]
+    fn a_share_without_volfs_follows_renames_and_never_leaves_itself() {
+        NO_VOLFS.set(true);
+        let base = std::env::temp_dir().join(format!("krun-no-volfs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("share");
+        fs::create_dir_all(root.join("a/b")).unwrap();
+        fs::create_dir_all(base.join("outside/b")).unwrap();
+        fs::write(root.join("a/b/file"), b"inside").unwrap();
+        fs::write(base.join("outside/b/file"), b"secret").unwrap();
+        let filesystem = PassthroughFs::new(
+            Config {
+                root_dir: root.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            Arc::new(InodeAllocator::new()),
+        )
+        .unwrap();
+        FileSystem::init(&filesystem, FsOptions::empty()).unwrap();
+        let ctx = Context {
+            uid: 0,
+            gid: 0,
+            pid: 0,
+        };
+        let name = |name: &str| CString::new(name).unwrap();
+        let find = |parent, child: &str| {
+            FileSystem::lookup(&filesystem, ctx, parent, &name(child)).map(|entry| entry.inode)
+        };
+        let read = |inode| -> io::Result<String> {
+            let mut text = String::new();
+            io::Read::read_to_string(
+                &mut filesystem.open_inode(inode, libc::O_RDONLY)?,
+                &mut text,
+            )?;
+            Ok(text)
+        };
+        let a = find(fuse::ROOT_ID, "a").unwrap();
+        let b = find(a, "b").unwrap();
+        let file = find(b, "file").unwrap();
+        assert_eq!(read(file).unwrap(), "inside");
+
+        // A renamed directory takes along what the guest already knows.
+        let rename = |from: &str, to: &str| {
+            FileSystem::rename(
+                &filesystem,
+                ctx,
+                fuse::ROOT_ID,
+                &name(from),
+                fuse::ROOT_ID,
+                &name(to),
+                0,
+            )
+        };
+        rename("a", "moved").unwrap();
+        assert_eq!(read(file).unwrap(), "inside");
+        assert!(find(b, "file").is_ok());
+
+        // Something else renames it, and a link out of the share takes its place.
+        fs::rename(root.join("moved"), root.join("kept")).unwrap();
+        std::os::unix::fs::symlink(base.join("outside"), root.join("moved")).unwrap();
+        assert!(read(file).is_err());
+        assert!(find(b, "file").is_err());
+        assert!(FileSystem::unlink(&filesystem, ctx, b, &name("file")).is_err());
+        assert!(
+            FileSystem::mkdir(
+                &filesystem,
+                ctx,
+                b,
+                &name("new"),
+                0o755,
+                0,
+                Extensions::default()
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_dir(base.join("outside/b")).unwrap().count(), 1);
+
+        // Found again under its new name, everything beneath it works.
+        assert_eq!(find(fuse::ROOT_ID, "kept").unwrap(), a);
+        assert_eq!(read(file).unwrap(), "inside");
+
+        // Another file under the same name is not taken for this one, which
+        // stays readable to a guest that has it open.
+        let (handle, _) =
+            FileSystem::open(&filesystem, ctx, file, false, libc::O_RDONLY as u32).unwrap();
+        fs::write(root.join("new"), b"replaced").unwrap();
+        fs::rename(root.join("new"), root.join("kept/b/file")).unwrap();
+        let (attr, timeout) = FileSystem::getattr(&filesystem, ctx, file, handle).unwrap();
+        assert_eq!((attr.st_size, timeout), (6, Duration::ZERO));
+        assert_eq!(read(find(b, "file").unwrap()).unwrap(), "replaced");
+        let other = find(b, "file").unwrap();
+        fs::write(root.join("new"), b"again").unwrap();
+        fs::rename(root.join("new"), root.join("kept/b/file")).unwrap();
+        let error = FileSystem::getattr(&filesystem, ctx, other, None).unwrap_err();
+        assert_eq!(
+            error.raw_os_error(),
+            Some(116),
+            "ESTALE as the guest knows it"
+        );
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
