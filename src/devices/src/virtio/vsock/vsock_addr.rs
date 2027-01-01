@@ -227,19 +227,18 @@ mod tests {
 
     #[test]
     fn ipv4_round_trip() {
-        let buf = [
-            2, 0, // AF_INET (LE)
-            0x1f, 0x90, // port 8080 (BE)
-            127, 0, 0, 1, // 127.0.0.1
-            0, 0, 0, 0, 0, 0, 0, 0, // padding
-        ];
-        let addr = VsockAddr::parse_linux(&buf, 16).unwrap();
-        assert_eq!(
-            addr.inet().unwrap(),
-            "127.0.0.1:8080".parse::<SocketAddr>().unwrap()
-        );
-        assert_eq!(addr.linux_len(), 16);
-        assert_eq!(&addr.to_linux_bytes()[..8], &buf[..8]);
+        // AF_INET is little-endian, the port and the address big-endian.
+        for (wire, text) in [
+            ([2, 0, 0x1f, 0x90, 127, 0, 0, 1], "127.0.0.1:8080"),
+            ([2, 0, 0, 53, 10, 0, 2, 2], "10.0.2.2:53"),
+        ] {
+            let mut buf = [0u8; 16];
+            buf[..8].copy_from_slice(&wire);
+            let addr = VsockAddr::parse_linux(&buf, 16).unwrap();
+            assert_eq!(addr.inet().unwrap(), text.parse::<SocketAddr>().unwrap());
+            assert_eq!(addr.linux_len(), 16, "{text}");
+            assert_eq!(&addr.to_linux_bytes()[..8], &wire, "{text}");
+        }
     }
 
     #[test]
@@ -281,15 +280,6 @@ mod tests {
         let mut v6 = [0; 28];
         v6[0] = defs::LINUX_AF_INET6 as u8;
         assert!(VsockAddr::parse_linux(&v6, 16).is_none());
-    }
-
-    #[test]
-    fn ipv4_port_and_addr_byte_order() {
-        let addr = VsockAddr::Inet(SocketAddrV4::new(Ipv4Addr::new(10, 0, 2, 2), 53).into());
-        let b = addr.to_linux_bytes();
-        assert_eq!(&b[0..2], &[2, 0]);
-        assert_eq!(&b[2..4], &53u16.to_be_bytes());
-        assert_eq!(&b[4..8], &[10, 0, 2, 2]);
     }
 
     #[cfg(target_os = "linux")]
