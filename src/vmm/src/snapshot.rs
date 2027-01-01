@@ -4006,10 +4006,11 @@ pub fn open_cow_memory_from_paths(descs: &[MemfdRegionDesc]) -> io::Result<Guest
     for d in descs {
         let size = d.len as usize;
         let (ptr, flags) = if !d.path.is_empty() {
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&d.path)
+            // Read-only: a private mapping takes the guest's writes in its own
+            // pages, so a clone never needs, and is never given, a way to
+            // write the RAM it shares with its source and siblings. A
+            // sandboxed clone is granted only reads of it.
+            let file = std::fs::File::open(&d.path)
                 .map_err(|e| io_err(format!("open {}: {e}", d.path)))?;
             let flags = libc::MAP_PRIVATE;
             // Safety: mapping `size` bytes of the owner's guest-RAM file at
