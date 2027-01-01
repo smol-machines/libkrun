@@ -1195,57 +1195,34 @@ mod stats_tests {
         assert_eq!(stats.in_use(), 2 * 1024 * 1024 * 1024);
     }
 
-    /// Entries are packed, not `repr(C)`-aligned. Reading them on a 16-byte
-    /// stride silently shifts every field after the first, which is the bug
-    /// this asserts against: parsing the same bytes on the wrong stride would
-    /// not see the second tag at all.
     #[test]
-    fn entries_are_read_on_a_ten_byte_stride() {
-        let buf = entries(&[
-            (uapi::VIRTIO_BALLOON_S_MEMTOT, 4096),
-            (uapi::VIRTIO_BALLOON_S_AVAIL, 1024),
-        ]);
-        assert_eq!(buf.len(), 20, "two packed entries are 20 bytes, not 32");
+    fn a_sample_keeps_every_complete_entry_it_can_read() {
+        use uapi::{VIRTIO_BALLOON_S_AVAIL as AVAIL, VIRTIO_BALLOON_S_MEMTOT as MEMTOT};
+        let sample = |mem_total, mem_available| {
+            Some(BalloonStats {
+                mem_total,
+                mem_available,
+                ..Default::default()
+            })
+        };
+        // Entries are packed, so a 16-byte stride would miss the second tag.
+        let packed = entries(&[(MEMTOT, 4096), (AVAIL, 1024)]);
+        assert_eq!(packed.len(), 20, "two packed entries are 20 bytes, not 32");
+        // A newer guest sends tags this build has never heard of.
+        let unknown_tags = entries(&[(9999, 0xdead_beef), (MEMTOT, 2048), (4242, 1), (AVAIL, 512)]);
+        let mut trailing_partial = entries(&[(MEMTOT, 777)]);
+        trailing_partial.extend_from_slice(&[0xff; 4]);
 
-        let stats = parse_stats_buffer(&buf).expect("parses");
-        assert_eq!(stats.mem_total, 4096);
-        assert_eq!(stats.mem_available, 1024);
-    }
-
-    /// A newer guest sends tags this build has never heard of. They must be
-    /// skipped, leaving the known fields intact rather than derailing the rest
-    /// of the buffer.
-    #[test]
-    fn an_unknown_tag_does_not_discard_the_rest_of_the_sample() {
-        let buf = entries(&[
-            (9999, 0xdead_beef),
-            (uapi::VIRTIO_BALLOON_S_MEMTOT, 2048),
-            (4242, 1),
-            (uapi::VIRTIO_BALLOON_S_AVAIL, 512),
-        ]);
-
-        let stats = parse_stats_buffer(&buf).expect("known tags still parse");
-        assert_eq!(stats.mem_total, 2048);
-        assert_eq!(stats.mem_available, 512);
-    }
-
-    /// A short buffer carries no complete entry; reporting a zeroed sample as
-    /// though it were real would claim the guest has no memory at all.
-    #[test]
-    fn a_buffer_too_short_for_one_entry_yields_no_sample() {
-        assert_eq!(parse_stats_buffer(&[]), None);
-        assert_eq!(parse_stats_buffer(&[0u8; STAT_ENTRY_LEN - 1]), None);
-    }
-
-    /// A trailing partial entry is dropped, but the complete ones before it
-    /// still count.
-    #[test]
-    fn a_trailing_partial_entry_is_ignored() {
-        let mut buf = entries(&[(uapi::VIRTIO_BALLOON_S_MEMTOT, 777)]);
-        buf.extend_from_slice(&[0xff; 4]);
-
-        let stats = parse_stats_buffer(&buf).expect("the complete entry parses");
-        assert_eq!(stats.mem_total, 777);
+        for (case, buf, expected) in [
+            ("packed entries", packed, sample(4096, 1024)),
+            ("unknown tags", unknown_tags, sample(2048, 512)),
+            ("trailing partial entry", trailing_partial, sample(777, 0)),
+            // A zeroed sample would claim the guest has no memory at all.
+            ("empty", vec![], None),
+            ("short of one entry", vec![0; STAT_ENTRY_LEN - 1], None),
+        ] {
+            assert_eq!(parse_stats_buffer(&buf), expected, "{case}");
+        }
     }
 }
 
