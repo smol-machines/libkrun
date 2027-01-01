@@ -24,7 +24,7 @@ use super::proxy::ProxyRawHandle;
 #[cfg(test)]
 use super::proxy::ProxyRemoval;
 use super::proxy::{ListenerDesc, Proxy, ProxyError, ProxyStatus, ProxyUpdate, StreamIntercept};
-use super::reaper::{ReapRequest, ReaperThread, apply_removal};
+use super::reaper::{ReapRequest, ReaperThread, apply_removal, schedule_connect_retry};
 use super::snapshot_gate::SnapshotGate;
 use super::sys;
 use super::timesync::TimesyncThread;
@@ -473,7 +473,8 @@ impl VsockMuxer {
         debug!("[VSOCK_TIMING] MuxerThread spawned");
 
         self.reaper_sender = Some(sender);
-        let reaper = ReaperThread::new(receiver, self.proxy_map.clone());
+        let reaper = ReaperThread::new(receiver, self.proxy_map.clone())
+            .retrying_connects(interrupt, self.host_event_gate.clone());
         reaper.run();
         debug!("[VSOCK_TIMING] ReaperThread spawned");
 
@@ -733,6 +734,10 @@ impl VsockMuxer {
                 polling.1,
                 polling.2,
             );
+        }
+
+        if let (Some(at), Some(sender)) = (update.retry_connect, &self.reaper_sender) {
+            schedule_connect_retry(sender, id, &source, at);
         }
 
         apply_removal(

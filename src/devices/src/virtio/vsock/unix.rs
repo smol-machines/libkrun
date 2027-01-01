@@ -8,6 +8,7 @@ use std::net::Shutdown;
 use std::num::Wrapping;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use socket2::{Domain, SockAddr, Socket, Type};
 
@@ -44,8 +45,8 @@ pub struct UnixProxy {
     last_tx_cnt_sent: Wrapping<u32>,
     push_cnt: Wrapping<u32>,
     rx_cnt: Wrapping<u32>,
-    /// Number of OP_REQUEST retries after guest RST during ReverseInit.
-    connect_retries: u32,
+    /// When the guest first refused this connection, during ReverseInit.
+    refused_since: Option<Instant>,
     /// Set once the host peer half-closed its send side (our recv hit EOF) and
     /// we forwarded a partial SHUTDOWN to the guest. Guards against re-sending
     /// the shutdown and marks that host→guest is done while guest→host still
@@ -63,9 +64,16 @@ pub struct UnixProxy {
     rx_paused: bool,
 }
 
-/// Safety cap on OP_REQUEST retries. Each retry is naturally paced by
-/// the vsock virtio round-trip (~100-500μs), so 10000 retries ≈ 1-5s.
-const MAX_CONNECT_RETRIES: u32 = 10000;
+/// How long a host connection waits for the guest to accept it. A client that
+/// gives up sooner closes its socket, which ends the wait.
+const GUEST_ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Pause before asking a guest that has refused for `waited` again: short at
+/// first, so a guest about to listen is not kept waiting, and longer for one
+/// that is busy, which answering requests would slow further.
+fn retry_delay(waited: Duration) -> Duration {
+    (waited / 16).clamp(Duration::from_millis(1), Duration::from_millis(20))
+}
 
 /// Create a nonblocking AF_UNIX stream socket for the host-IPC proxy.
 fn proxy_sock_create(id: u64) -> Result<Socket, ProxyError> {
@@ -113,7 +121,7 @@ impl UnixProxy {
             last_tx_cnt_sent: Wrapping(0),
             push_cnt: Wrapping(0),
             rx_cnt: Wrapping(0),
-            connect_retries: 0,
+            refused_since: None,
             local_read_shutdown: false,
             write_shutdown_pending: false,
             tx_buf: VecDeque::new(),
@@ -153,7 +161,7 @@ impl UnixProxy {
             peer_fwd_cnt: Wrapping(0),
             push_cnt: Wrapping(0),
             path: Default::default(),
-            connect_retries: 0,
+            refused_since: None,
             local_read_shutdown: false,
             write_shutdown_pending: false,
             tx_buf: VecDeque::new(),
@@ -166,6 +174,24 @@ impl UnixProxy {
         // Keep the host socket NON-BLOCKING; guest->host sends drain via
         // `flush_tx` and buffer on WouldBlock so a stalled peer can never block
         // the vsock muxer thread. See smol-machines/smolvm#1093.
+    }
+
+    /// The host socket is not polled until the guest accepts, so a client that
+    /// has given up is only noticed by looking. Asking on its behalf would
+    /// pile requests onto a guest that is already slow to answer.
+    fn abandoned_by_host(&mut self) -> Option<ProxyUpdate> {
+        if !sys::peer_hung_up(&self.sock) {
+            return None;
+        }
+        debug!(
+            "host closed id={:#x} before the guest accepted; not retrying",
+            self.id
+        );
+        self.status = ProxyStatus::Closed;
+        Some(ProxyUpdate {
+            remove_proxy: ProxyRemoval::Immediate,
+            ..Default::default()
+        })
     }
 
     fn push_connect_rsp(&self, result: i32) {
@@ -642,6 +668,20 @@ impl Proxy for UnixProxy {
         );
     }
 
+    fn retry_connect(&mut self) -> ProxyUpdate {
+        if self.status != ProxyStatus::ReverseInit {
+            return ProxyUpdate::default();
+        }
+        if let Some(update) = self.abandoned_by_host() {
+            return update;
+        }
+        self.push_op_request();
+        ProxyUpdate {
+            signal_queue: true,
+            ..Default::default()
+        }
+    }
+
     fn process_op_response(&mut self, pkt: &VsockPacket) -> ProxyUpdate {
         debug!(
             "process_op_response: id={} src_port={} dst_port={}",
@@ -693,43 +733,31 @@ impl Proxy for UnixProxy {
             self.id, self.tx_cnt, self.last_tx_cnt_sent
         );
 
-        // If we're in ReverseInit (sent OP_REQUEST, got RST because guest
-        // listener isn't ready yet), immediately re-send OP_REQUEST.
-        // The vsock virtio round-trip (~100-500μs) naturally throttles retries.
-        //
-        // The host socket is not polled until the guest accepts, so a host
-        // client that has already given up is only noticed here. Without this
-        // check every abandoned connect kept retrying: a host probing a slow
-        // guest every few ms stacked thousands of retry loops on the guest's
-        // vsock queue and slowed the boot it was waiting for.
-        if self.status == ProxyStatus::ReverseInit && sys::peer_hung_up(&self.sock) {
-            debug!(
-                "host closed id={:#x} before the guest accepted; not retrying",
-                self.id
-            );
-            self.status = ProxyStatus::Closed;
+        // In ReverseInit this is the guest refusing our OP_REQUEST: nothing
+        // listens there yet, or its backlog is full. Ask again shortly.
+        if self.status == ProxyStatus::ReverseInit {
+            let now = Instant::now();
+            let waited = now - *self.refused_since.get_or_insert(now);
+            if let Some(update) = self.abandoned_by_host() {
+                return update;
+            }
+            if waited >= GUEST_ACCEPT_TIMEOUT {
+                warn!(
+                    "the guest accepted no connection on port {} for {waited:?}; closing id={:#x}",
+                    self.peer_port, self.id
+                );
+                self.status = ProxyStatus::Closed;
+                // The guest holds nothing for this connection, so the host
+                // client can learn of it at once.
+                return ProxyUpdate {
+                    remove_proxy: ProxyRemoval::Immediate,
+                    ..Default::default()
+                };
+            }
             return ProxyUpdate {
-                remove_proxy: ProxyRemoval::Deferred,
+                retry_connect: Some(now + retry_delay(waited)),
                 ..Default::default()
             };
-        }
-        if self.status == ProxyStatus::ReverseInit && self.connect_retries < MAX_CONNECT_RETRIES {
-            self.connect_retries += 1;
-            if self.connect_retries.is_multiple_of(100) {
-                debug!(
-                    "connect retry #{} for id={:#x}",
-                    self.connect_retries, self.id
-                );
-            }
-            self.push_op_request();
-            return ProxyUpdate::default();
-        }
-
-        if self.connect_retries >= MAX_CONNECT_RETRIES {
-            warn!(
-                "giving up after {} connect retries for id={:#x}",
-                self.connect_retries, self.id
-            );
         }
 
         ProxyUpdate {
@@ -1135,6 +1163,58 @@ mod tests {
             Arc::new(SnapshotGate::default()),
         );
         (proxy, peer)
+    }
+
+    #[test]
+    fn a_refused_connection_is_asked_for_again_until_the_guest_has_had_its_time() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+        let rx = TestQueue::new(GuestAddress(0x4000), &mem, 8);
+        let (mut proxy, _peer) = proxy_with_peer(&mem, &rx);
+        rx.dtable[0].set(HDR, (VSOCK_PKT_HDR_SIZE + 64) as u32, 2, 0);
+        rx.avail.ring[0].set(0);
+        rx.avail.idx.set(1);
+
+        let refused = Instant::now();
+        let update = proxy.release();
+        assert!(matches!(update.remove_proxy, ProxyRemoval::Keep));
+        assert!(update.retry_connect.unwrap() >= refused + Duration::from_millis(1));
+        assert_eq!(rx.used.idx.get(), 0, "asked again without a pause");
+
+        assert!(proxy.retry_connect().signal_queue);
+        assert_eq!(rx.used.idx.get(), 1);
+        assert_eq!(
+            mem.read_obj::<u16>(GuestAddress(HDR + 30)).unwrap(),
+            uapi::VSOCK_OP_REQUEST
+        );
+
+        proxy.refused_since = refused.checked_sub(GUEST_ACCEPT_TIMEOUT - Duration::from_secs(1));
+        assert!(proxy.release().retry_connect.is_some());
+        proxy.refused_since = refused.checked_sub(GUEST_ACCEPT_TIMEOUT);
+        let update = proxy.release();
+        assert!(update.retry_connect.is_none());
+        assert!(matches!(update.remove_proxy, ProxyRemoval::Immediate));
+    }
+
+    #[test]
+    fn a_connection_its_host_client_left_is_not_asked_for_again() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+        let rx = TestQueue::new(GuestAddress(0x4000), &mem, 8);
+        let (mut proxy, peer) = proxy_with_peer(&mem, &rx);
+        assert!(proxy.release().retry_connect.is_some());
+        drop(peer);
+        let update = proxy.retry_connect();
+        assert!(!update.signal_queue);
+        assert!(matches!(update.remove_proxy, ProxyRemoval::Immediate));
+    }
+
+    #[test]
+    fn retries_slow_down_for_a_guest_that_stays_busy() {
+        assert_eq!(retry_delay(Duration::ZERO), Duration::from_millis(1));
+        assert_eq!(
+            retry_delay(Duration::from_millis(160)),
+            Duration::from_millis(10)
+        );
+        assert_eq!(retry_delay(GUEST_ACCEPT_TIMEOUT), Duration::from_millis(20));
     }
 
     #[test]
